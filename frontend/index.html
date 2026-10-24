@@ -1,0 +1,154 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>AeroVerse</title>
+    <!-- 所有样式统一抽离到 style.css，方便后续换肤 -->
+    <link rel="stylesheet" href="/style.css" />
+    <style>
+      /* 极暗深空渐变光晕：中心极暗深紫 #08050c → 边缘纯黑 #000000。
+         位于最底层，Three.js canvas（透明）叠加其上，绝不影响中间卡片。 */
+      body {
+        background: radial-gradient(
+          ellipse at 50% 42%,
+          #08050c 0%,
+          #050309 34%,
+          #030207 66%,
+          #000000 100%
+        );
+        background-attachment: fixed;
+      }
+    </style>
+  </head>
+  <body>
+    <div id="app"></div>
+
+    <!-- 底部玻璃态控制面板：所有按钮统一使用 .glass-btn 基类 + 语义化变体类 -->
+    <div id="control-panel">
+      <button id="import-photos-btn" class="glass-btn animated-btn glass-btn--primary" type="button">
+        <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" class="arr-2"><path d="M16.1716 10.9999L10.8076 5.63589L12.2218 4.22168L20 11.9999L12.2218 19.778L10.8076 18.3638L16.1716 12.9999H4V10.9999H16.1716Z"></path></svg>
+        <span class="text">📁 导入照片</span>
+        <span class="circle"></span>
+        <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" class="arr-1"><path d="M16.1716 10.9999L10.8076 5.63589L12.2218 4.22168L20 11.9999L12.2218 19.778L10.8076 18.3638L16.1716 12.9999H4V10.9999H16.1716Z"></path></svg>
+      </button>
+      <button id="phone-upload-btn" class="glass-btn animated-btn glass-btn--primary" type="button">
+        <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" class="arr-2"><path d="M16.1716 10.9999L10.8076 5.63589L12.2218 4.22168L20 11.9999L12.2218 19.778L10.8076 18.3638L16.1716 12.9999H4V10.9999H16.1716Z"></path></svg>
+        <span class="text">📱 手机传图</span>
+        <span class="circle"></span>
+        <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" class="arr-1"><path d="M16.1716 10.9999L10.8076 5.63589L12.2218 4.22168L20 11.9999L12.2218 19.778L10.8076 18.3638L16.1716 12.9999H4V10.9999H16.1716Z"></path></svg>
+      </button>
+      <span class="panel-divider"></span>
+      <button id="clear-photos-btn" class="glass-btn animated-btn glass-btn--danger" type="button">
+        <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" class="arr-2"><path d="M16.1716 10.9999L10.8076 5.63589L12.2218 4.22168L20 11.9999L12.2218 19.778L10.8076 18.3638L16.1716 12.9999H4V10.9999H16.1716Z"></path></svg>
+        <span class="text">🗑️ 清空所有照片</span>
+        <span class="circle"></span>
+        <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" class="arr-1"><path d="M16.1716 10.9999L10.8076 5.63589L12.2218 4.22168L20 11.9999L12.2218 19.778L10.8076 18.3638L16.1716 12.9999H4V10.9999H16.1716Z"></path></svg>
+      </button>
+      <span class="panel-divider"></span>
+      <button class="glass-btn animated-btn active" data-layout="scatter" type="button">
+        <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" class="arr-2"><path d="M16.1716 10.9999L10.8076 5.63589L12.2218 4.22168L20 11.9999L12.2218 19.778L10.8076 18.3638L16.1716 12.9999H4V10.9999H16.1716Z"></path></svg>
+        <span class="text">散落</span>
+        <span class="circle"></span>
+        <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" class="arr-1"><path d="M16.1716 10.9999L10.8076 5.63589L12.2218 4.22168L20 11.9999L12.2218 19.778L10.8076 18.3638L16.1716 12.9999H4V10.9999H16.1716Z"></path></svg>
+      </button>
+      <button class="glass-btn animated-btn" data-layout="sphere" type="button">
+        <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" class="arr-2"><path d="M16.1716 10.9999L10.8076 5.63589L12.2218 4.22168L20 11.9999L12.2218 19.778L10.8076 18.3638L16.1716 12.9999H4V10.9999H16.1716Z"></path></svg>
+        <span class="text">球体</span>
+        <span class="circle"></span>
+        <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" class="arr-1"><path d="M16.1716 10.9999L10.8076 5.63589L12.2218 4.22168L20 11.9999L12.2218 19.778L10.8076 18.3638L16.1716 12.9999H4V10.9999H16.1716Z"></path></svg>
+      </button>
+      <button class="glass-btn animated-btn" data-layout="ring" type="button">
+        <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" class="arr-2"><path d="M16.1716 10.9999L10.8076 5.63589L12.2218 4.22168L20 11.9999L12.2218 19.778L10.8076 18.3638L16.1716 12.9999H4V10.9999H16.1716Z"></path></svg>
+        <span class="text">圆环</span>
+        <span class="circle"></span>
+        <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" class="arr-1"><path d="M16.1716 10.9999L10.8076 5.63589L12.2218 4.22168L20 11.9999L12.2218 19.778L10.8076 18.3638L16.1716 12.9999H4V10.9999H16.1716Z"></path></svg>
+      </button>
+      <button class="glass-btn animated-btn" data-layout="helix" type="button">
+        <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" class="arr-2"><path d="M16.1716 10.9999L10.8076 5.63589L12.2218 4.22168L20 11.9999L12.2218 19.778L10.8076 18.3638L16.1716 12.9999H4V10.9999H16.1716Z"></path></svg>
+        <span class="text">螺旋</span>
+        <span class="circle"></span>
+        <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" class="arr-1"><path d="M16.1716 10.9999L10.8076 5.63589L12.2218 4.22168L20 11.9999L12.2218 19.778L10.8076 18.3638L16.1716 12.9999H4V10.9999H16.1716Z"></path></svg>
+      </button>
+      <button class="glass-btn animated-btn" data-layout="grid" type="button">
+        <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" class="arr-2"><path d="M16.1716 10.9999L10.8076 5.63589L12.2218 4.22168L20 11.9999L12.2218 19.778L10.8076 18.3638L16.1716 12.9999H4V10.9999H16.1716Z"></path></svg>
+        <span class="text">网格</span>
+        <span class="circle"></span>
+        <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" class="arr-1"><path d="M16.1716 10.9999L10.8076 5.63589L12.2218 4.22168L20 11.9999L12.2218 19.778L10.8076 18.3638L16.1716 12.9999H4V10.9999H16.1716Z"></path></svg>
+      </button>
+      <button class="glass-btn animated-btn" data-layout="wave" type="button">
+        <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" class="arr-2"><path d="M16.1716 10.9999L10.8076 5.63589L12.2218 4.22168L20 11.9999L12.2218 19.778L10.8076 18.3638L16.1716 12.9999H4V10.9999H16.1716Z"></path></svg>
+        <span class="text">波浪</span>
+        <span class="circle"></span>
+        <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" class="arr-1"><path d="M16.1716 10.9999L10.8076 5.63589L12.2218 4.22168L20 11.9999L12.2218 19.778L10.8076 18.3638L16.1716 12.9999H4V10.9999H16.1716Z"></path></svg>
+      </button>
+      <button class="glass-btn animated-btn" data-layout="tunnel" type="button">
+        <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" class="arr-2"><path d="M16.1716 10.9999L10.8076 5.63589L12.2218 4.22168L20 11.9999L12.2218 19.778L10.8076 18.3638L16.1716 12.9999H4V10.9999H16.1716Z"></path></svg>
+        <span class="text">隧道</span>
+        <span class="circle"></span>
+        <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" class="arr-1"><path d="M16.1716 10.9999L10.8076 5.63589L12.2218 4.22168L20 11.9999L12.2218 19.778L10.8076 18.3638L16.1716 12.9999H4V10.9999H16.1716Z"></path></svg>
+      </button>
+    </div>
+
+<!-- 悬浮参数面板：实时调节布局的空间半径 / 间距 与 纵向缩放 / 高度 -->
+    <div id="param-panel">
+      <p class="param-head">⚙️ 布局参数</p>
+      <div class="param-row">
+        <label for="layout-scale">空间半径 / 间距</label>
+        <input id="layout-scale" type="range" min="0.5" max="3" step="0.01" value="1" />
+        <span id="layout-scale-value" class="param-value">1.00</span>
+      </div>
+      <div class="param-row">
+        <label for="layout-height">纵向缩放 / 高度</label>
+        <input id="layout-height" type="range" min="0.5" max="3" step="0.01" value="1" />
+        <span id="layout-height-value" class="param-value">1.00</span>
+      </div>
+    </div>
+    <!-- 屏幕中央加载遮罩 -->
+    <div id="loading-overlay" class="loading-overlay hidden" aria-hidden="true">
+      <div class="loading-box">
+        <p id="loading-text" class="loading-text">正在加载照片…</p>
+        <div class="progress-track">
+          <div id="progress-bar" class="progress-bar"></div>
+        </div>
+        <button id="cancel-import-btn" type="button">终止导入</button>
+      </div>
+    </div>
+
+    <!-- 原图预览覆盖层 -->
+    <div id="original-overlay" class="loading-overlay hidden" aria-hidden="true">
+      <div class="loading-box loading-box--preview">
+        <img id="original-image" alt="原图预览" />
+      </div>
+    </div>
+
+    <!-- 手机传图：二维码弹窗（赛博朋克流光卡片） -->
+    <div id="qr-overlay" class="loading-overlay qr-overlay hidden" aria-hidden="true">
+      <div class="qr-modal">
+        <p class="qr-title">📱 手机扫码上传照片</p>
+        <p id="qr-fallback-hint" class="qr-fallback-hint">端口 8080 被占用，已自动切换</p>
+        <div id="qr-code"></div>
+        <p id="qr-url" class="qr-url"></p>
+        <button id="qr-close-btn" type="button" class="glass-btn glass-btn--primary">关闭</button>
+      </div>
+    </div>
+
+    <!-- 清空照片：确认弹窗（赛博朋克流光卡片，与手机传图同款） -->
+    <div id="clear-overlay" class="loading-overlay qr-overlay hidden" aria-hidden="true">
+      <div class="qr-modal">
+        <p class="qr-title">🗑️ 清空所有照片</p>
+        <p class="qr-url">确定要清空所有照片吗？<br />此操作会同时删除磁盘缓存和 3D 宇宙里的照片，且无法恢复。</p>
+        <div class="qr-actions">
+          <button id="clear-cancel-btn" type="button" class="glass-btn glass-btn--primary">取消</button>
+          <button id="clear-confirm-btn" type="button" class="glass-btn glass-btn--danger">确认清空</button>
+        </div>
+      </div>
+    </div>
+
+    <div id="toast" class="toast" aria-live="polite"></div>
+    <div id="receive-status" aria-live="polite"></div>
+
+    <script src="https://cdn.jsdelivr.net/npm/qrcodejs@1.0.0/qrcode.min.js"></script>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>
