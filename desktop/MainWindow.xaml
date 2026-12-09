@@ -9,9 +9,8 @@
         Title="AeroVerse"
         Icon="Assets/app.ico"
         WindowStyle="None"
-        AllowsTransparency="True"
         WindowState="Maximized"
-        Background="White">
+        Background="#000000">
     <Grid>
         <wv2:WebView2 Name="webView" />
     </Grid>

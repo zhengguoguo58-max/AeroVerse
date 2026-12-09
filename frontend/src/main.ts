@@ -1,22 +1,10 @@
 import * as THREE from 'three';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
+import QRCode from 'qrcode';
 
 // —— WebView2 宿主对象类型声明（仅桌面端存在，浏览器开发环境为 undefined） ——
 declare global {
   interface Window {
-    // 二维码生成器（qrcodejs，通过 CDN 脚本加载后挂在 window 上）
-    QRCode?: {
-      new (
-        el: HTMLElement | string,
-        opts: {
-          text: string;
-          width?: number;
-          height?: number;
-          colorDark?: string;
-          colorLight?: string;
-        }
-      ): void;
-    };
     chrome?: {
       webview?: {
         hostObjects: {
@@ -25,7 +13,14 @@ declare global {
             ImportDroppedPhotoAsync(fileName: string, base64: string): Promise<string | null>;
             FetchOriginalAsync(index: number): Promise<string | null>;
             GetServerUrlAsync(): Promise<string>;
+            GetLoopbackUrlAsync(): Promise<string>;
             GetServerFellBackAsync(): Promise<boolean>;
+            GetLanCandidatesJsonAsync(): Promise<string>;
+            StartTunnelAsync(forceRestart: boolean): Promise<string>;
+            StopTunnel(): void;
+            MinimizeWindow(): void;
+            ToggleWindowState(): void;
+            CloseToTray(): void;
           };
           PhotoManager: {
             ClearAllPhotosAsync(): Promise<boolean>;
@@ -67,9 +62,10 @@ const camera = new THREE.PerspectiveCamera(
 camera.position.set(0, 0, 18);
 
 // 3. 渲染器（alpha: true 让 canvas 透明，露出 index.html 里的深空渐变背景）
+// 限制最大像素比为 2，防止 4K/高 DPI 屏幕下 WebGL 填满率过高导致掉帧
 const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
 renderer.setSize(window.innerWidth, window.innerHeight);
-renderer.setPixelRatio(window.devicePixelRatio);
+renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
 container.appendChild(renderer.domElement);
 
 // 4. 轨道控制器：鼠标左键拖拽旋转、滚轮缩放、缓慢自动旋转
@@ -81,12 +77,6 @@ controls.autoRotate = true; // 相机自动缓慢旋转
 controls.autoRotateSpeed = 0.6; // 数值越小转得越慢
 controls.minDistance = 5;
 controls.maxDistance = 60;
-
-// 5. 灯光：环境光打底 + 点光源制造明暗立体感
-scene.add(new THREE.AmbientLight(0xffffff, 0.55));
-const pointLight = new THREE.PointLight(0xffffff, 50, 0, 2);
-pointLight.position.set(0, 0, 0); // 放在宇宙中心，照片离中心越近越亮
-scene.add(pointLight);
 
 // ============================================================
 // 6. 深空背景：黑体辐射恒星光谱 + 三层纵深星空 + 极暗深空光晕 Sprite
@@ -256,10 +246,10 @@ function createNebulaGlowTexture(): THREE.CanvasTexture {
 interface StarLayer {
   points: THREE.Points;
   geometry: THREE.BufferGeometry;
-  count: number;
-  baseColors: Float32Array; // 原始颜色（亮度已 baked，闪烁时用它做基准）
-  twinkle: Float32Array;    // 每颗星的闪烁幅度（0 = 不闪烁）
-  phase: Float32Array;      // 每颗星的闪烁相位 0~1
+  baseColors: Float32Array;     // 原始颜色（亮度已 baked，闪烁时用它做基准）
+  twinkle: Float32Array;        // 每颗星的闪烁幅度（0 = 不闪烁）
+  phase: Float32Array;          // 每颗星的闪烁相位 0~1
+  twinkleIndices: Int32Array;   // 预索引：仅包含会闪烁的星星下标，避免每帧空遍历全部 20500 颗星
 }
 
 const starLayers: StarLayer[] = [];
@@ -302,6 +292,7 @@ function createStarLayer(
   const twinkle = new Float32Array(count);
   const phase = new Float32Array(count);
 
+  const twinkleIndexList: number[] = [];
   for (let i = 0; i < count; i++) {
     const r = radiusMin + Math.random() * (radiusMax - radiusMin);
     const theta = Math.random() * Math.PI * 2;
@@ -324,7 +315,12 @@ function createStarLayer(
 
     phase[i] = Math.random();
     // 仅部分星星参与呼吸闪烁，幅度极微弱（约 ±4%~10%）
-    twinkle[i] = Math.random() < twinkleRatio ? 0.04 + Math.random() * 0.10 : 0;
+    if (Math.random() < twinkleRatio) {
+      twinkle[i] = 0.04 + Math.random() * 0.10;
+      twinkleIndexList.push(i);
+    } else {
+      twinkle[i] = 0;
+    }
   }
 
   const geometry = new THREE.BufferGeometry();
@@ -348,25 +344,40 @@ function createStarLayer(
   points.renderOrder = -10;     // 画在星云之后、照片之前
   starGroup.add(points);
 
-  return { points, geometry, count, baseColors, twinkle, phase };
+  return {
+    points,
+    geometry,
+    baseColors,
+    twinkle,
+    phase,
+    twinkleIndices: Int32Array.from(twinkleIndexList),
+  };
 }
 
-// 渲染循环里用 sin(time) 配合顶点颜色，让部分星星做极其微弱的呼吸闪烁
-function updateStarTwinkle(): void {
+// 星空闪烁节流至 ~30fps，且只遍历预索引的闪烁子集，大幅降低 CPU 与 GPU 缓冲上传开销
+let twinkleAccum = 0;
+const TWINKLE_INTERVAL = 1 / 30;
+
+function updateStarTwinkle(delta: number): void {
+  twinkleAccum += delta;
+  if (twinkleAccum < TWINKLE_INTERVAL) return;
+  twinkleAccum = 0;
+
   for (const layer of starLayers) {
+    const indices = layer.twinkleIndices;
+    if (indices.length === 0) continue;
+
     const attr = layer.geometry.getAttribute('color') as THREE.BufferAttribute;
     const colors = attr.array as Float32Array;
     const base = layer.baseColors;
     const tw = layer.twinkle;
     const ph = layer.phase;
 
-    for (let i = 0; i < layer.count; i++) {
-      const amp = tw[i];
-      if (amp === 0) continue; // 不闪烁的星星跳过，省 CPU
-
+    for (let j = 0; j < indices.length; j++) {
+      const i = indices[j];
       const speed = 0.5 + ph[i] * 2.6;
       const s = Math.sin(bgTime * speed + ph[i] * Math.PI * 2);
-      const k = 1 + amp * s;
+      const k = 1 + tw[i] * s;
       const o = i * 3;
       colors[o] = base[o] * k;
       colors[o + 1] = base[o + 1] * k;
@@ -556,142 +567,13 @@ const TUNNEL_DEPTH = 34;    // 隧道从近到远的总纵深
 const TUNNEL_RINGS = 7;     // 同心圆环数量
 const TUNNEL_RADIUS_MIN_RATIO = 0.25; // 最深处圆环半径占最外环的比例
 
-// 用 Fibonacci 球体算法，把 photoCount 个点均匀铺在球面上
-function fibonacciSphere(count: number, radius: number): THREE.Vector3[] {
-  const points: THREE.Vector3[] = [];
-  const goldenAngle = Math.PI * (3 - Math.sqrt(5));
-  for (let i = 0; i < count; i++) {
-    const y = 1 - (i / (count - 1)) * 2; // y 从 1 递减到 -1
-    const r = Math.sqrt(Math.max(0, 1 - y * y));
-    const theta = goldenAngle * i;
-    points.push(
-      new THREE.Vector3(
-        Math.cos(theta) * r * radius,
-        y * radius,
-        Math.sin(theta) * r * radius
-      )
-    );
-  }
-  return points;
-}
-
-// 圆环布局：照片在水平（XZ 平面）的大圆环上均匀分布
-function buildRingPositions(count: number, radius: number): THREE.Vector3[] {
-  const points: THREE.Vector3[] = [];
-  for (let i = 0; i < count; i++) {
-    const theta = (i / count) * Math.PI * 2;
-    points.push(
-      new THREE.Vector3(Math.cos(theta) * radius, 0, Math.sin(theta) * radius)
-    );
-  }
-  return points;
-}
-
-// 螺旋布局：像 DNA 链条一样向上盘旋
-function buildHelixPositions(
-  count: number,
-  radius: number,
-  turns: number,
-  height: number
-): THREE.Vector3[] {
-  const points: THREE.Vector3[] = [];
-  for (let i = 0; i < count; i++) {
-    const t = count === 1 ? 0 : i / (count - 1); // 0 -> 1
-    const theta = t * turns * Math.PI * 2; // 绕圈角度
-    const y = (t - 0.5) * height; // 从 -height/2 升到 +height/2
-    points.push(
-      new THREE.Vector3(Math.cos(theta) * radius, y, Math.sin(theta) * radius)
-    );
-  }
-  return points;
-}
-
-// 网格布局：把照片排成整齐的平面阵列（照片墙），Z 轴统一为 0，形成一张正对相机的照片墙
-function buildGridPositions(
-  count: number,
-  columns: number,
-  cellX: number,
-  cellY: number
-): THREE.Vector3[] {
-  const points: THREE.Vector3[] = [];
-  const cols = Math.max(1, Math.min(count, columns)); // 列数不超过照片总数
-  const rows = Math.ceil(count / cols);               // 行数
-  for (let i = 0; i < count; i++) {
-    const col = i % cols;
-    const row = Math.floor(i / cols);
-    const x = (col - (cols - 1) / 2) * cellX;         // 水平居中
-    const y = ((rows - 1) / 2 - row) * cellY;         // 顶部在上、垂直居中
-    points.push(new THREE.Vector3(x, y, 0));          // Z 统一为 0
-  }
-  return points;
-}
-
-// 波浪布局：照片排成整齐的列，Z 轴（纵深）和 Y 轴（高度）按正弦波平滑起伏，
-// 像一面正在飘动的照片旗帜。
-function buildWavePositions(
-  count: number,
-  columns: number,
-  cellX: number,
-  cellY: number
-): THREE.Vector3[] {
-  const points: THREE.Vector3[] = [];
-  const cols = Math.max(1, Math.min(count, columns)); // 列数不超过照片总数
-  const rows = Math.ceil(count / cols);               // 行数
-  for (let i = 0; i < count; i++) {
-    const col = i % cols;
-    const row = Math.floor(i / cols);
-    const x = (col - (cols - 1) / 2) * cellX;         // 水平排列，与网格一致
-    const baseY = ((rows - 1) / 2 - row) * cellY;     // 顶部在上、垂直居中
-    // 沿列方向传播的正弦波：列越靠右相位越大，形成从左到右的波浪起伏
-    const phase = col * WAVE_FREQ + row * WAVE_ROW_PHASE;
-    const y = baseY + Math.sin(phase) * cellY * WAVE_AMP_Y;       // 高度随正弦起伏
-    const z = Math.sin(phase + Math.PI / 2) * cellX * WAVE_AMP_Z; // 纵深错位起伏
-    points.push(new THREE.Vector3(x, y, z));
-  }
-  return points;
-}
-
-// 隧道布局：照片形成真正的「时空隧道」——多层同心圆环，越往 Z 轴深处半径越小，
-// 每张照片朝向圆心（Z 轴深处），驾驶视角一路向隧道里延伸。
-function buildTunnelPositions(
-  count: number,
-  radius: number,
-  depth: number,
-  rings: number
-): THREE.Vector3[] {
-  const points: THREE.Vector3[] = [];
-  for (let i = 0; i < count; i++) {
-    points.push(tunnelPoint(i, count, radius, depth, rings));
-  }
-  return points;
-}
-
-const gridPositions = buildGridPositions(
-  photoCount,
-  GRID_COLUMNS,
-  GRID_SPACING_X,
-  GRID_SPACING_Y
-);
-const spherePositions = fibonacciSphere(photoCount, SPHERE_RADIUS);
-const ringPositions = buildRingPositions(photoCount, RING_RADIUS);
-const helixPositions = buildHelixPositions(
-  photoCount,
-  HELIX_RADIUS,
-  HELIX_TURNS,
-  HELIX_HEIGHT
-);
-const wavePositions = buildWavePositions(
-  photoCount,
-  WAVE_COLUMNS,
-  GRID_SPACING_X,
-  GRID_SPACING_Y
-);
-const tunnelPositions = buildTunnelPositions(
-  photoCount,
-  TUNNEL_RADIUS,
-  TUNNEL_DEPTH,
-  TUNNEL_RINGS
-);
+// 新增 3 种深空立体形态参数：星系旋臂 / 莫比乌斯带 / 星云漩涡
+const GALAXY_ARMS = 3;
+const GALAXY_RADIUS = 19;
+const MOBIUS_RADIUS = 14;
+const MOBIUS_HALF_WIDTH = 4.2;
+const VORTEX_RADIUS = 17;
+const VORTEX_HEIGHT = 24;
 
 // 朝向辅助：计算“面向屏幕中心（原点）”的目标四元数
 // 复用同一个 Object3D，避免每帧 new 对象造成额外开销
@@ -703,8 +585,18 @@ function facingCenter(position: THREE.Vector3): THREE.Quaternion {
   return lookAtCenter.quaternion.clone();
 }
 
-// 七种布局的名称
-type LayoutName = 'scatter' | 'sphere' | 'ring' | 'helix' | 'grid' | 'wave' | 'tunnel';
+// 十种空间布局的名称
+type LayoutName =
+  | 'scatter'
+  | 'sphere'
+  | 'ring'
+  | 'helix'
+  | 'galaxy'
+  | 'mobius'
+  | 'vortex'
+  | 'grid'
+  | 'wave'
+  | 'tunnel';
 
 const layoutLerp = 0.06; // 布局切换动画的平滑系数
 
@@ -748,29 +640,51 @@ function buildPlaceholderPhotos(): void {
   photo.userData.originalPosition = photo.position.clone();
   photo.userData.originalRotation = photo.quaternion.clone();
 
-  // 球体布局：球面目标坐标 + 面向屏幕中心的目标朝向
-  photo.userData.spherePosition = spherePositions[i].clone();
-  photo.userData.sphereRotation = facingCenter(spherePositions[i]);
+  // 统一复用单一的 *Point 布局算法，确保占位卡片与真实导入照片的 10 种空间形态完全一致
+  const sp = fibSpherePoint(i, photoCount, SPHERE_RADIUS);
+  photo.userData.spherePosition = sp;
+  photo.userData.sphereRotation = facingCenter(sp);
 
-  // 圆环布局：水平圆环目标坐标 + 面向屏幕中心的目标朝向
-  photo.userData.ringPosition = ringPositions[i].clone();
-  photo.userData.ringRotation = facingCenter(ringPositions[i]);
+  const rp = ringPoint(i, photoCount, RING_RADIUS);
+  photo.userData.ringPosition = rp;
+  photo.userData.ringRotation = facingCenter(rp);
 
-  // 螺旋布局：DNA 盘旋目标坐标 + 面向屏幕中心的目标朝向
-  photo.userData.helixPosition = helixPositions[i].clone();
-  photo.userData.helixRotation = facingCenter(helixPositions[i]);
+  const hp = helixPoint(i, photoCount, HELIX_RADIUS, HELIX_TURNS, HELIX_HEIGHT);
+  photo.userData.helixPosition = hp;
+  photo.userData.helixRotation = facingCenter(hp);
 
-  // 网格布局：整齐照片墙目标坐标 + 面向相机初始位置的目标朝向
-  photo.userData.gridPosition = gridPositions[i].clone();
-  photo.userData.gridRotation = facingCenter(gridPositions[i]);
+  const gp = gridPoint(i, photoCount, GRID_COLUMNS, GRID_SPACING_X, GRID_SPACING_Y);
+  photo.userData.gridPosition = gp;
+  photo.userData.gridRotation = facingCenter(gp);
 
-  // 波浪布局：飘动旗帜目标坐标 + 面向屏幕中心的目标朝向
-  photo.userData.wavePosition = wavePositions[i].clone();
-  photo.userData.waveRotation = facingCenter(wavePositions[i]);
+  const wp = wavePoint(i, photoCount, WAVE_COLUMNS, GRID_SPACING_X, GRID_SPACING_Y);
+  photo.userData.wavePosition = wp;
+  photo.userData.waveRotation = facingCenter(wp);
 
-  // 隧道布局：圆筒通道目标坐标 + 面向屏幕中心的目标朝向
-  photo.userData.tunnelPosition = tunnelPositions[i].clone();
-  photo.userData.tunnelRotation = facingCenter(tunnelPositions[i]);
+  const tp = tunnelPoint(i, photoCount, TUNNEL_RADIUS, TUNNEL_DEPTH, TUNNEL_RINGS);
+  photo.userData.tunnelPosition = tp;
+  photo.userData.tunnelRotation = facingCenter(tp);
+
+  const galPos = galaxyPoint(i, photoCount, GALAXY_RADIUS);
+  photo.userData.galaxyPosition = galPos;
+  photo.userData.galaxyRotation = facingCenter(galPos);
+
+  const mobPos = mobiusPoint(i, photoCount, MOBIUS_RADIUS, MOBIUS_HALF_WIDTH);
+  photo.userData.mobiusPosition = mobPos;
+  photo.userData.mobiusRotation = facingCenter(mobPos);
+
+  const vorPos = vortexPoint(i, photoCount, VORTEX_RADIUS, VORTEX_HEIGHT);
+  photo.userData.vortexPosition = vorPos;
+  photo.userData.vortexRotation = facingCenter(vorPos);
+
+  // 布局变换编排元数据（波浪延迟起飞 + 3D 弧线轨道 + 呼吸相位）
+  photo.userData.layoutIndex = i;
+  photo.userData.morphStartPos = photo.position.clone();
+  photo.userData.morphArcAxis = new THREE.Vector3();
+  photo.userData.morphProgress = 1;
+  photo.userData.morphDelay = 0;
+  photo.userData.morphDuration = 1.0;
+  photo.userData.ambientPhase = Math.random() * Math.PI * 2;
 
   // 当前实际目标位置 / 朝向（初始为散落状态）
   photo.userData.targetPosition = photo.userData.originalPosition.clone();
@@ -788,6 +702,7 @@ window.addEventListener('resize', () => {
   camera.aspect = window.innerWidth / window.innerHeight;
   camera.updateProjectionMatrix();
   renderer.setSize(window.innerWidth, window.innerHeight);
+  renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
 });
 
 // 10. 3D 聚焦预览：点击照片“平滑飞到镜头前”，点击空白飞回原位
@@ -961,6 +876,15 @@ renderer.domElement.addEventListener('pointerup', (event) => {
   handleClick(event);
 });
 
+// 鼠标拖出画布或窗口失焦时，确保拖拽/平移状态必定复位，绝不卡死
+const resetPointerDragState = () => {
+  isOrbitDragging = false;
+  isPanning = false;
+};
+window.addEventListener('pointerup', resetPointerDragState);
+window.addEventListener('pointercancel', resetPointerDragState);
+window.addEventListener('blur', resetPointerDragState);
+
 // 预览滚轮缩放：把照片放大/缩小，范围 1.0 ~ 5.0
 renderer.domElement.addEventListener(
   'wheel',
@@ -994,11 +918,14 @@ function applySliderScale(base: THREE.Vector3, out: THREE.Vector3): void {
   );
 }
 
-function applyLayout(layout: LayoutName): void {
+function applyLayout(layout: LayoutName, animateMorph = true): void {
+  const layoutChanged = layout !== currentLayout;
   currentLayout = layout;
+  const total = Math.max(1, photoMeshes.length);
 
-  // 遍历所有照片，把它们的 targetPosition / targetRotation 设为对应布局（目标坐标叠加滑块缩放）
-  for (const photo of photoMeshes) {
+  // 遍历所有照片，更新目标坐标，并在切换形态时编排「波浪错峰起飞 + 3D 弧线轨迹」
+  for (let idx = 0; idx < photoMeshes.length; idx++) {
+    const photo = photoMeshes[idx];
     const target = photo.userData;
     switch (layout) {
       case 'sphere':
@@ -1012,6 +939,18 @@ function applyLayout(layout: LayoutName): void {
       case 'helix':
         applySliderScale(target.helixPosition, target.targetPosition);
         target.targetRotation.copy(target.helixRotation);
+        break;
+      case 'galaxy':
+        applySliderScale(target.galaxyPosition, target.targetPosition);
+        target.targetRotation.copy(target.galaxyRotation);
+        break;
+      case 'mobius':
+        applySliderScale(target.mobiusPosition, target.targetPosition);
+        target.targetRotation.copy(target.mobiusRotation);
+        break;
+      case 'vortex':
+        applySliderScale(target.vortexPosition, target.targetPosition);
+        target.targetRotation.copy(target.vortexRotation);
         break;
       case 'grid':
         applySliderScale(target.gridPosition, target.targetPosition);
@@ -1031,6 +970,32 @@ function applyLayout(layout: LayoutName): void {
         target.targetRotation.copy(target.originalRotation);
         break;
     }
+
+    if (animateMorph && layoutChanged && photo !== selectedPhoto) {
+      const startPos = (target.morphStartPos as THREE.Vector3) || new THREE.Vector3();
+      startPos.copy(photo.position);
+      target.morphStartPos = startPos;
+
+      // 计算与飞行方向垂直的 3D 轨道弧线偏移（带轻微环绕旋涡感，告别生硬直线插值）
+      const arc = (target.morphArcAxis as THREE.Vector3) || new THREE.Vector3();
+      const travelX = target.targetPosition.x - startPos.x;
+      const travelY = target.targetPosition.y - startPos.y;
+      const travelZ = target.targetPosition.z - startPos.z;
+      const dist = Math.hypot(travelX, travelY, travelZ);
+      const swirlSign = idx % 2 === 0 ? 1 : -1;
+      const arcHeight = Math.min(6.5, dist * 0.24) * swirlSign;
+      arc.set(
+        -travelZ * 0.16 * swirlSign,
+        arcHeight * 0.55 + Math.sin(idx * 0.7) * 1.4,
+        travelX * 0.16 * swirlSign
+      );
+      target.morphArcAxis = arc;
+
+      // 波浪式错峰起飞延迟（0 ~ 0.36s），整片宇宙像星潮般依次涌入新形态
+      target.morphDelay = (idx / total) * 0.36;
+      target.morphDuration = 0.92 + (idx % 5) * 0.06;
+      target.morphProgress = 0;
+    }
   }
 
   // 更新按钮高亮状态
@@ -1041,7 +1006,7 @@ function applyLayout(layout: LayoutName): void {
 
 for (const button of layoutButtons) {
   button.addEventListener('click', () => {
-    applyLayout(button.dataset.layout as LayoutName);
+    applyLayout(button.dataset.layout as LayoutName, true);
   });
 }
 
@@ -1065,7 +1030,7 @@ if (layoutScaleSlider) {
     const value = parseFloat(layoutScaleSlider.value);
     layoutScaleMultiplier = Number.isFinite(value) ? value : 1.0;
     updateSliderLabels();
-    applyLayout(currentLayout); // 照片实时平滑飞向新计算出的位置
+    applyLayout(currentLayout, false); // 滑块实时平滑缩放，不触发形态重排波浪
   });
 }
 
@@ -1074,11 +1039,100 @@ if (layoutHeightSlider) {
     const value = parseFloat(layoutHeightSlider.value);
     layoutHeightMultiplier = Number.isFinite(value) ? value : 1.0;
     updateSliderLabels();
-    applyLayout(currentLayout);
+    applyLayout(currentLayout, false);
   });
 }
 
 updateSliderLabels();
+
+// 复用临时向量，为每种空间形态叠加实时宇宙微动态（零 GC 分配）
+const liveTargetPos = new THREE.Vector3();
+const morphScaleTemp = new THREE.Vector3();
+
+function computeLiveTargetPosition(
+  base: THREE.Vector3,
+  idx: number,
+  phase: number,
+  out: THREE.Vector3
+): THREE.Vector3 {
+  out.copy(base);
+  const t = bgTime;
+
+  switch (currentLayout) {
+    case 'galaxy':
+    case 'vortex': {
+      // 星系与漩涡：整体缓慢绕 Y 轴公转 + 轻微垂直星盘呼吸
+      const speed = currentLayout === 'vortex' ? 0.22 : 0.12;
+      const angle = t * speed;
+      const cos = Math.cos(angle);
+      const sin = Math.sin(angle);
+      const rx = base.x * cos - base.z * sin;
+      const rz = base.x * sin + base.z * cos;
+      out.set(rx, base.y + Math.sin(t * 1.1 + phase) * 0.35, rz);
+      break;
+    }
+    case 'ring': {
+      // 圆环：土星环式轻微倾角缓慢公转
+      const angle = t * 0.14;
+      const cos = Math.cos(angle);
+      const sin = Math.sin(angle);
+      const rx = base.x * cos - base.z * sin;
+      const rz = base.x * sin + base.z * cos;
+      out.set(rx, base.y + Math.sin(t * 0.9 + idx * 0.25) * 0.45, rz);
+      break;
+    }
+    case 'helix': {
+      // DNA 双螺旋：绕中心缓慢旋升呼吸
+      const angle = t * 0.18;
+      const cos = Math.cos(angle);
+      const sin = Math.sin(angle);
+      out.set(
+        base.x * cos - base.z * sin,
+        base.y + Math.sin(t * 1.2 + idx * 0.2) * 0.28,
+        base.x * sin + base.z * cos
+      );
+      break;
+    }
+    case 'mobius': {
+      // 莫比乌斯环：整体缓慢旋转 + 丝带波纹律动
+      const angle = t * 0.15;
+      const cos = Math.cos(angle);
+      const sin = Math.sin(angle);
+      const lift = Math.sin(t * 1.3 + idx * 0.3) * 0.38;
+      out.set(base.x * cos - base.z * sin, base.y + lift, base.x * sin + base.z * cos);
+      break;
+    }
+    case 'wave': {
+      // 波浪：实时流动的星海波涛
+      const wave = Math.sin(t * 1.6 + base.x * 0.35 + base.y * 0.25);
+      out.set(base.x, base.y + wave * 0.55, base.z + Math.cos(t * 1.4 + base.x * 0.3) * 0.65);
+      break;
+    }
+    case 'sphere': {
+      // 球体：克制的径向深空呼吸感
+      const pulse = 1 + Math.sin(t * 0.95 + idx * 0.18) * 0.032;
+      out.multiplyScalar(pulse);
+      break;
+    }
+    case 'tunnel': {
+      // 隧道：前后深度微呼吸
+      out.z = base.z + Math.sin(t * 1.1 + idx * 0.22) * 0.45;
+      break;
+    }
+    case 'grid':
+    case 'scatter':
+    default: {
+      // 散落与网格：零重力失重微漂浮
+      out.y = base.y + Math.sin(t * 0.85 + phase) * 0.22;
+      break;
+    }
+  }
+  return out;
+}
+
+function easeInOutQuint(t: number): number {
+  return t < 0.5 ? 16 * t * t * t * t * t : 1 - Math.pow(-2 * t + 2, 5) / 2;
+}
 
 // 11. 渲染循环：每帧用 lerp 做平滑聚焦 / 回位动画
 let lastBgTime = performance.now();
@@ -1090,24 +1144,26 @@ function animate() {
   const now = performance.now();
   const delta = Math.min(0.05, Math.max(0, (now - lastBgTime) / 1000));
   lastBgTime = now;
+  const dt60 = delta * 60; // 以 60fps 为基准的帧率无关缩放因子（适配 120Hz/144Hz/240Hz 高刷屏）
+  const layoutAlpha = 1 - Math.pow(1 - layoutLerp, dt60);
+  const focusAlpha = 1 - Math.pow(1 - focusLerp, dt60);
+  const flingDampAlpha = 1 - Math.pow(1 - FLING_DAMP, dt60);
+
   bgTime += delta;
   starGroup.rotation.y += delta * 0.012;
-  // 用 sin(time) 让部分星星做微弱的呼吸闪烁
-  updateStarTwinkle();
+  // 用 sin(time) 让部分星星做微弱的呼吸闪烁（节流至 30fps）
+  updateStarTwinkle(delta);
 
   controls.update();
 
   // —— 自定义惯性滑行：拖拽松手后相机沿原方向继续做带阻尼的太空滑行 ——
-  // 只在不聚焦、未按住拖拽、且轨道控制可用时生效。
-  // 聚焦照片飞入时 selectedPhoto 已被赋值且 flingVelocity 已清零，这里不会执行，
-  // 所以绝不会干扰照片定位；布局切换只移动照片、不动相机，同样不受影响。
   if (!selectedPhoto && controls.enabled && !isOrbitDragging) {
     if (flingVelocity.lengthSq() > FLING_STOP * FLING_STOP) {
-      // 把相机相对中心的偏移转成球坐标，推进水平/垂直角（与 OrbitControls 轨道完全同构）
+      // 把相机相对中心的偏移转成球坐标，按帧率无关步长推进水平/垂直角
       flingOffset.subVectors(camera.position, controls.target);
       flingSpherical.setFromVector3(flingOffset);
-      flingSpherical.theta += flingVelocity.x;
-      flingSpherical.phi += flingVelocity.y;
+      flingSpherical.theta += flingVelocity.x * dt60;
+      flingSpherical.phi += flingVelocity.y * dt60;
       flingSpherical.phi = THREE.MathUtils.clamp(
         flingSpherical.phi,
         FLING_PHI_CLAMP,
@@ -1118,8 +1174,8 @@ function animate() {
       camera.position.copy(controls.target).add(flingOffset);
       camera.lookAt(controls.target);
     }
-    // 用 lerp 让角速度平滑逼近 0（等价指数衰减，实现“惯性滑行”到自然停下）
-    flingVelocity.lerp(flingZero, FLING_DAMP);
+    // 帧率无关指数衰减，保证高刷屏与 60Hz 屏滑行手感一致
+    flingVelocity.lerp(flingZero, flingDampAlpha);
     if (flingVelocity.lengthSq() < FLING_STOP * FLING_STOP) {
       flingVelocity.set(0, 0);
     }
@@ -1128,7 +1184,8 @@ function animate() {
   // 相机当前朝向（用于计算镜头正前方目标点）
   camera.getWorldDirection(cameraDir);
 
-  for (const photo of photoMeshes) {
+  for (let i = 0; i < photoMeshes.length; i++) {
+    const photo = photoMeshes[i];
     const material = photo.material as THREE.MeshBasicMaterial;
     const home = photo.userData;
 
@@ -1138,45 +1195,70 @@ function animate() {
         .copy(camera.position)
         .addScaledVector(cameraDir, focusDistance)
         .add(panOffset);
-      photo.position.lerp(focusTargetPos, focusLerp);
+      photo.position.lerp(focusTargetPos, focusAlpha);
 
       // 2) 平滑转动，始终面向镜头
       lookTarget.position.copy(photo.position);
       lookTarget.lookAt(camera.position);
-      photo.quaternion.slerp(lookTarget.quaternion, focusLerp);
+      photo.quaternion.slerp(lookTarget.quaternion, focusAlpha);
 
       // 3) 平滑放大（滚轮缩放范围 1.0 ~ 5.0，叠加在基准倍数上）
       photo.scale.lerp(
         focusTargetScale.setScalar(focusScale * photoZoom),
-        focusLerp
+        focusAlpha
       );
 
       // 4) 自身保持完全不透明
-      material.opacity += (1 - material.opacity) * focusLerp;
+      material.opacity += (1 - material.opacity) * focusAlpha;
     } else {
-      // 非聚焦照片：平滑飞向当前目标（球体坐标、圆环坐标或初始散落位置）
-      photo.position.lerp(home.targetPosition, layoutLerp);
+      const idx = typeof home.layoutIndex === 'number' ? home.layoutIndex : i;
+      const phase = typeof home.ambientPhase === 'number' ? home.ambientPhase : i * 0.5;
+      computeLiveTargetPosition(home.targetPosition, idx, phase, liveTargetPos);
 
-      // 修复镜像：让照片正面（+Z）始终面向镜头。
-      // 之前照片正面朝内（lookAt 原点）叠加双面渲染，旋转视角时会把“背面”
-      // 翻到眼前，底片内容左右镜像。改成每帧面向相机后，用户永远只看到正面，
-      // 从根本上杜绝左右镜像反转。
+      // 如果正处于形态切换编排期：走「错峰延迟 + 3D 弧线轨道 + 飞行中段微放大」
+      const progress = typeof home.morphProgress === 'number' ? home.morphProgress : 1;
+      if (progress < 1) {
+        const delay = typeof home.morphDelay === 'number' ? home.morphDelay : 0;
+        if (delay > 0) {
+          home.morphDelay = Math.max(0, delay - delta);
+        } else {
+          const duration = typeof home.morphDuration === 'number' ? home.morphDuration : 1.0;
+          const next = Math.min(1, progress + delta / Math.max(0.2, duration));
+          home.morphProgress = next;
+
+          const ease = easeInOutQuint(next);
+          const arcFactor = Math.sin(ease * Math.PI);
+          const startPos = (home.morphStartPos as THREE.Vector3) || photo.position;
+          const arcAxis = (home.morphArcAxis as THREE.Vector3) || flingOffset.set(0, 0, 0);
+
+          photo.position.lerpVectors(startPos, liveTargetPos, ease);
+          photo.position.addScaledVector(arcAxis, arcFactor);
+
+          // 飞行中段轻微膨胀 12%，落位自然回正，增加空间纵深感
+          const bloom = 1 + 0.12 * arcFactor;
+          morphScaleTemp.copy(home.homeScale).multiplyScalar(bloom);
+          photo.scale.lerp(morphScaleTemp, focusAlpha);
+        }
+      } else {
+        photo.position.lerp(liveTargetPos, layoutAlpha);
+        photo.scale.lerp(home.homeScale, layoutAlpha);
+      }
+
+      // 修复镜像：让照片正面（+Z）始终面向镜头
       lookTarget.position.copy(photo.position);
       lookTarget.lookAt(camera.position);
-      photo.quaternion.slerp(lookTarget.quaternion, layoutLerp);
-
-      photo.scale.lerp(home.homeScale, layoutLerp);
+      photo.quaternion.slerp(lookTarget.quaternion, layoutAlpha);
 
       // 有聚焦对象时降到 0.2 做视觉聚焦，否则恢复为 1
       const targetOpacity = selectedPhoto ? 0.2 : 1;
-      material.opacity += (targetOpacity - material.opacity) * focusLerp;
+      material.opacity += (targetOpacity - material.opacity) * focusAlpha;
     }
 
     // 米白光晕：预览（飞入镜头前）时略微增强，其余恢复基础透明度
     const glowMaterial = photo.userData.glowMaterial as THREE.MeshBasicMaterial | undefined;
     if (glowMaterial) {
       const glowTarget = photo === selectedPhoto ? PHOTO_GLOW_OPACITY_FOCUS : PHOTO_GLOW_OPACITY;
-      glowMaterial.opacity += (glowTarget - glowMaterial.opacity) * focusLerp;
+      glowMaterial.opacity += (glowTarget - glowMaterial.opacity) * focusAlpha;
     }
   }
 
@@ -1210,11 +1292,52 @@ function ringPoint(index: number, count: number, radius: number): THREE.Vector3 
   return new THREE.Vector3(Math.cos(theta) * radius, 0, Math.sin(theta) * radius);
 }
 
+// 双螺旋：奇数/偶数照片分属两条相位相差 180° 的 DNA 交错链条
 function helixPoint(index: number, count: number, radius: number, turns: number, height: number): THREE.Vector3 {
-  const t = count <= 1 ? 0 : index / (count - 1);
-  const theta = t * turns * Math.PI * 2;
+  const strand = index % 2;
+  const pairIndex = Math.floor(index / 2);
+  const pairCount = Math.max(1, Math.ceil(count / 2));
+  const t = pairCount <= 1 ? 0.5 : pairIndex / (pairCount - 1);
+  const theta = t * turns * Math.PI * 2 + strand * Math.PI;
   const y = (t - 0.5) * height;
   return new THREE.Vector3(Math.cos(theta) * radius, y, Math.sin(theta) * radius);
+}
+
+// 星系旋臂：3 条对数螺旋星臂 + 银心略厚、外围收薄的真实星盘结构
+function galaxyPoint(index: number, count: number, maxRadius: number): THREE.Vector3 {
+  const arm = index % GALAXY_ARMS;
+  const t = count <= 1 ? 0.5 : index / (count - 1);
+  const r = 2.6 + Math.pow(t, 0.72) * (maxRadius - 2.6);
+  const spin = t * Math.PI * 3.4;
+  const armAngle = (arm / GALAXY_ARMS) * Math.PI * 2;
+  const scatter = ((index * 17) % 11 - 5) * 0.038;
+  const theta = armAngle + spin + scatter;
+  const thickness = (1 - t * 0.72) * 2.8;
+  const y = Math.sin(index * 2.3) * thickness;
+  return new THREE.Vector3(Math.cos(theta) * r, y, Math.sin(theta) * r);
+}
+
+// 莫比乌斯环：单侧扭转 180° 的 3D 数学空间丝带
+function mobiusPoint(index: number, count: number, radius: number, halfWidth: number): THREE.Vector3 {
+  const rows = 3;
+  const band = (index % rows) / (rows - 1) - 0.5; // -0.5, 0, 0.5
+  const u = count <= 1 ? 0 : (Math.floor(index / rows) / Math.max(1, Math.ceil(count / rows))) * Math.PI * 2;
+  const v = band * 2 * halfWidth;
+  const halfU = u / 2;
+  const radial = radius + v * Math.cos(halfU);
+  const x = radial * Math.cos(u);
+  const z = radial * Math.sin(u);
+  const y = v * Math.sin(halfU) * 1.45;
+  return new THREE.Vector3(x, y, z);
+}
+
+// 星云漩涡：从深空底部星核盘旋向上张开的 3D 漏斗吸积漩涡
+function vortexPoint(index: number, count: number, maxRadius: number, height: number): THREE.Vector3 {
+  const t = count <= 1 ? 0.5 : index / (count - 1);
+  const r = 2.2 + Math.pow(t, 1.35) * (maxRadius - 2.2);
+  const theta = t * Math.PI * 9.0 + (index % 3) * 0.25;
+  const y = (t - 0.5) * height;
+  return new THREE.Vector3(Math.cos(theta) * r, y, Math.sin(theta) * r);
 }
 
 // 网格布局：把第 index 张照片排进 rows×cols 的平面阵列，返回居中后的相对坐标（Z=0 照片墙）
@@ -1430,6 +1553,27 @@ function addImportedPhoto(
   photo.userData.tunnelPosition = tp;
   photo.userData.tunnelRotation = facingCenter(tp);
 
+  // 星系旋臂 / 莫比乌斯带 / 星云漩涡
+  const galPos = galaxyPoint(index, total, GALAXY_RADIUS + (sphereRadius - SPHERE_RADIUS));
+  photo.userData.galaxyPosition = galPos;
+  photo.userData.galaxyRotation = facingCenter(galPos);
+
+  const mobPos = mobiusPoint(index, total, MOBIUS_RADIUS + (sphereRadius - SPHERE_RADIUS) * 0.6, MOBIUS_HALF_WIDTH);
+  photo.userData.mobiusPosition = mobPos;
+  photo.userData.mobiusRotation = facingCenter(mobPos);
+
+  const vorPos = vortexPoint(index, total, VORTEX_RADIUS + (sphereRadius - SPHERE_RADIUS) * 0.7, VORTEX_HEIGHT + Math.min(18, total * 0.12));
+  photo.userData.vortexPosition = vorPos;
+  photo.userData.vortexRotation = facingCenter(vorPos);
+
+  photo.userData.layoutIndex = index;
+  photo.userData.morphStartPos = photo.position.clone();
+  photo.userData.morphArcAxis = new THREE.Vector3();
+  photo.userData.morphProgress = 1;
+  photo.userData.morphDelay = 0;
+  photo.userData.morphDuration = 1.0;
+  photo.userData.ambientPhase = Math.random() * Math.PI * 2;
+
   photo.userData.targetPosition = photo.userData.originalPosition.clone();
   photo.userData.targetRotation = photo.userData.originalRotation.clone();
 
@@ -1580,30 +1724,51 @@ function loadCacheTexture(url: string): Promise<THREE.Texture> {
   });
 }
 
+interface CachedPhotoRecord {
+  thumb: string;
+  original: string;
+}
+
+interface LoadedPhotoEntry {
+  texture: THREE.Texture;
+  sourceIndex: number;
+  original: string;
+}
+
 async function loadCacheThumbnails(
-  relPaths: string[]
-): Promise<{ texture: THREE.Texture; index: number }[]> {
-  const entries: { texture: THREE.Texture; index: number }[] = [];
-  const batchSize = 8;
+  records: CachedPhotoRecord[]
+): Promise<LoadedPhotoEntry[]> {
+  const total = records.length;
+  const slots: (LoadedPhotoEntry | null)[] = new Array(total).fill(null);
+  const concurrency = Math.min(16, total);
+  let nextIdx = 0;
+  let completed = 0;
 
-  for (let i = 0; i < relPaths.length; i++) {
-    try {
-      const texture = await loadCacheTexture(`${CACHE_HOST}${relPaths[i]}`);
-      entries.push({ texture, index: i });
-    } catch (err) {
-      console.warn('[AeroVerse] 缩略图加载失败，已跳过：', relPaths[i], err);
-    }
+  async function worker(): Promise<void> {
+    while (true) {
+      const i = nextIdx++;
+      if (i >= total) return;
+      const record = records[i];
+      try {
+        const texture = await loadCacheTexture(`${CACHE_HOST}${record.thumb}`);
+        slots[i] = { texture, sourceIndex: i, original: record.original || '' };
+      } catch (err) {
+        console.warn('[AeroVerse] 缩略图加载失败，已跳过：', record.thumb, err);
+      }
 
-    if ((i + 1) % batchSize === 0 || i === relPaths.length - 1) {
-      updateLoading(i + 1, relPaths.length, `正在加载缩略图 ${i + 1}/${relPaths.length}`);
+      completed++;
+      if (completed % 8 === 0 || completed === total) {
+        updateLoading(completed, total, `正在加载缩略图 ${completed}/${total}`);
+      }
     }
   }
 
-  return entries;
+  await Promise.all(Array.from({ length: concurrency }, () => worker()));
+  return slots.filter((e): e is LoadedPhotoEntry => e !== null);
 }
 
 // —— 按读取到的真实宽高比，把缩略图铺进 3D 场景 ——
-function buildImportedScene(entries: { texture: THREE.Texture; index: number }[]): void {
+function buildImportedScene(entries: LoadedPhotoEntry[]): void {
   const totalCount = entries.length;
 
   let maxPhotoWidth = IMPORT_BASE_SIZE;
@@ -1621,11 +1786,13 @@ function buildImportedScene(entries: { texture: THREE.Texture; index: number }[]
   const dynamicTunnelRadius = TUNNEL_RADIUS + safeGap;
   const dynamicTunnelDepth = TUNNEL_DEPTH + maxPhotoWidth * totalCount * 0.3;
 
-  for (const entry of entries) {
+  for (let layoutIndex = 0; layoutIndex < entries.length; layoutIndex++) {
+    const entry = entries[layoutIndex];
     try {
+      // 使用连续紧密的 layoutIndex（0..totalCount-1），即使中途有缩略图加载失败也不会造成布局越界或原图错位
       addImportedPhoto(
         entry.texture,
-        entry.index,
+        layoutIndex,
         totalCount,
         dynamicSphereRadius,
         dynamicRingRadius,
@@ -1637,7 +1804,8 @@ function buildImportedScene(entries: { texture: THREE.Texture; index: number }[]
 
       const photo = photoMeshes[photoMeshes.length - 1];
       photo.userData.isImported = true;
-      photo.userData.sourceIndex = entry.index;
+      photo.userData.sourceIndex = entry.sourceIndex;
+      photo.userData.originalRel = entry.original;
     } catch (err) {
       console.warn('[AeroVerse] 单张照片构建失败，已跳过：', err);
     }
@@ -1669,13 +1837,13 @@ async function previewOriginal(index: number, originalRel?: string): Promise<voi
   }
 }
 
-// —— 主流程：把用户选中的文件依次发给 C# 保存 + 生成缩略图，再构建 3D 场景 ——
+// —— 主流程：把用户选中的文件高速并发写入本地缓存 + 生成缩略图，再构建 3D 场景 ——
 async function importPhotos(files: File[]): Promise<void> {
   const bridge = getBridge();
   const runId = beginImport();
 
   // 第一瞬间强制显示全屏 Loading，绝不给用户“无响应 / 空白期”
-  showLoading('正在读取文件，请稍候…', true);
+  showLoading('正在准备极速导入…', true);
 
   if (!bridge) {
     updateLoading(0, 0, '当前环境不支持本地导入（请从桌面端 AeroVerse 运行）');
@@ -1684,70 +1852,103 @@ async function importPhotos(files: File[]): Promise<void> {
   }
 
   const accepted = filterPhotoFiles(files);
+  const skippedCount = files.length - accepted.length;
   if (accepted.length === 0) {
     console.warn('[AeroVerse] 没有可导入的照片（格式/大小/隐藏文件均被拦截）');
     hideLoading();
+    showToast('没有可导入的照片（仅支持 15MB 以内的 JPG/PNG/WebP）');
     return;
   }
 
+  if (skippedCount > 0) {
+    showToast(`已跳过 ${skippedCount} 个不支持或超过 15MB 的文件`);
+  }
+
   const limited = accepted.slice(0, IMPORT_MAX_PHOTOS);
+  if (accepted.length > IMPORT_MAX_PHOTOS) {
+    showToast(`单次最多导入 ${IMPORT_MAX_PHOTOS} 张，已自动截取前 ${IMPORT_MAX_PHOTOS} 张`);
+  }
   const total = limited.length;
 
-  let relPaths: string[] = [];
+  let successCount = 0;
+  let completedCount = 0;
   let aborted = false;
 
   try {
-    for (let batchStart = 0; batchStart < total; batchStart += IMPORT_BATCH_SIZE) {
-      const batch = limited.slice(batchStart, batchStart + IMPORT_BATCH_SIZE);
+    // 优先走 127.0.0.1 原始二进制并发回环通道（零 Base64、零 COM 序列化，跑满本机多核 CPU 与 SSD）
+    const loopbackUrl = await bridge.GetLoopbackUrlAsync();
 
-      for (let j = 0; j < batch.length; j++) {
-        if (importAborted(runId)) {
-          aborted = true;
-          break;
+    if (loopbackUrl) {
+      const concurrency = Math.min(6, Math.max(2, navigator.hardwareConcurrency || 6), total);
+      let cursor = 0;
+
+      const worker = async (): Promise<void> => {
+        while (true) {
+          if (importAborted(runId)) {
+            aborted = true;
+            return;
+          }
+          const idx = cursor++;
+          if (idx >= total) return;
+
+          const file = limited[idx];
+          try {
+            const resp = await fetch(
+              `${loopbackUrl}/upload?silent=1&name=${encodeURIComponent(file.name || 'photo.jpg')}`,
+              {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/octet-stream' },
+                body: file,
+              }
+            );
+            if (resp.ok) {
+              const data = await resp.json();
+              if (data && data.status === 'ok') {
+                successCount++;
+              }
+            }
+          } catch (err) {
+            console.warn('[AeroVerse] 单张高速导入失败，已跳过：', file.name, err);
+          }
+
+          completedCount++;
+          updateLoading(completedCount, total, `正在极速导入 ${completedCount}/${total} 张…`);
         }
+      };
 
-        const file = batch[j];
-        const globalIndex = batchStart + j;
+      updateLoading(0, total, `正在极速导入 0/${total} 张…`);
+      await Promise.all(Array.from({ length: concurrency }, () => worker()));
+    } else {
+      // 兜底：若本地 HTTP 服务未启动，退回 WebView2 Bridge Base64 传输
+      for (let batchStart = 0; batchStart < total; batchStart += IMPORT_BATCH_SIZE) {
+        const batch = limited.slice(batchStart, batchStart + IMPORT_BATCH_SIZE);
 
-        // —— 阶段 1：读取 File 并转 base64（实时反馈 + 分段让出主线程） ——
-        updateLoading(
-          globalIndex,
-          total,
-          `正在解析第 ${globalIndex + 1}/${total} 张照片…`
-        );
-        await new Promise((resolve) => setTimeout(resolve, 0));
-
-        try {
-          const buffer = await file.arrayBuffer();
-          const base64 = await arrayBufferToBase64Async(buffer, () =>
-            importAborted(runId)
-          );
-          if (base64 === null) {
+        for (let j = 0; j < batch.length; j++) {
+          if (importAborted(runId)) {
             aborted = true;
             break;
           }
 
-          // —— 阶段 2：把 base64 交给 C# 保存 + 生成缩略图 ——
-          updateLoading(
-            globalIndex + 1,
-            total,
-            `正在生成缩略图 ${globalIndex + 1}/${total}…`
-          );
-          await new Promise((resolve) => setTimeout(resolve, 0));
+          const file = batch[j];
+          const globalIndex = batchStart + j;
+          updateLoading(globalIndex, total, `正在导入 ${globalIndex + 1}/${total}…`);
 
-          const rel = await bridge.ImportDroppedPhotoAsync(file.name, base64);
-          if (rel) {
-            relPaths.push(rel);
+          try {
+            const buffer = await file.arrayBuffer();
+            const base64 = await arrayBufferToBase64Async(buffer, () => importAborted(runId));
+            if (base64 === null) {
+              aborted = true;
+              break;
+            }
+            const rel = await bridge.ImportDroppedPhotoAsync(file.name, base64);
+            if (rel) successCount++;
+          } catch (err) {
+            console.warn('[AeroVerse] 单张照片处理失败，已跳过：', file.name, err);
           }
-        } catch (err) {
-          console.warn('[AeroVerse] 单张照片处理失败，已跳过：', file.name, err);
         }
+
+        if (aborted) break;
       }
-
-      if (aborted) break;
-
-      // 本批处理完再让出主线程，让 UI / GC 喘口气，再进入下一批
-      await new Promise((resolve) => setTimeout(resolve, 0));
     }
   } catch (err) {
     console.error('[AeroVerse] 本地导入异常：', err);
@@ -1758,17 +1959,20 @@ async function importPhotos(files: File[]): Promise<void> {
   if (aborted || importAborted(runId)) {
     console.warn('[AeroVerse] 导入已终止');
     hideLoading();
+    if (successCount > 0) {
+      await rebuildPhotoUniverseFromCache();
+    }
     return;
   }
 
-  if (relPaths.length === 0) {
+  if (successCount === 0) {
     hideLoading();
     console.warn('[AeroVerse] 没有任何照片导入成功');
+    showToast('导入失败，请检查图片文件是否损坏');
     return;
   }
 
-  // 追加模式：新照片已经直接写入 D:\AeroVerse_Cache，和旧照片一起保留在磁盘上。
-  // 这里绝不清空旧缓存，而是全量重建 3D 宇宙，让「旧照片 + 新照片」一起显示。
+  // 追加模式：全量重建 3D 宇宙，让「旧照片 + 新照片」一起显示
   hideLoading();
   await rebuildPhotoUniverseFromCache();
 }
@@ -1820,12 +2024,21 @@ if (originalOverlay) {
 // P5：📱 手机传图（局域网扫码上传）
 // ============================================================
 
+let toastTimer: number | null = null;
+
 function showToast(message: string, duration = 3500): void {
   const toast = document.getElementById('toast');
   if (!toast) return;
+  if (toastTimer !== null) {
+    window.clearTimeout(toastTimer);
+    toastTimer = null;
+  }
   toast.textContent = message;
   toast.classList.add('show');
-  window.setTimeout(() => toast.classList.remove('show'), duration);
+  toastTimer = window.setTimeout(() => {
+    toastTimer = null;
+    toast.classList.remove('show');
+  }, duration);
 }
 
 // —— 📥 手机传图「正在接收」悬浮提示 ——
@@ -1851,102 +2064,256 @@ function hideReceiveStatus(): void {
   el.classList.remove('show');
 }
 
-// 手机传图完成后：清空场景里的假卡片/旧照片，再从 D:\AeroVerse_Cache 全量重建真实照片宇宙
+// 重建并发保护：同一时刻只允许一个重建任务运行；期间若再次触发则标记待重试，结束后再跑一次
+let isRebuildingUniverse = false;
+let pendingUniverseRebuild = false;
+
+// 手机传图/本地导入完成后：清空场景里的假卡片/旧照片，再从本地缓存全量重建真实照片宇宙
 async function rebuildPhotoUniverseFromCache(): Promise<void> {
+  if (isRebuildingUniverse) {
+    pendingUniverseRebuild = true;
+    return;
+  }
+
   const bridge = getBridge();
   if (!bridge) {
     showToast('请从桌面端 AeroVerse 运行以读取本地缓存');
     return;
   }
 
+  isRebuildingUniverse = true;
   try {
-    // 1) 通过 C# 局域网服务读取本地缓存目录里的最新缩略图列表
-    const baseUrl = await bridge.GetServerUrlAsync();
-    if (!baseUrl) {
-      showToast('局域网服务未启动，无法读取照片列表');
-      return;
-    }
+    do {
+      pendingUniverseRebuild = false;
 
-    showLoading('正在读取本地照片缓存…', false);
-
-    // baseUrl 是 http://IP:端口（由 C# GetServerUrlAsync 返回）。
-    // 桌面页虽然通过 https://app.local 加载，但 C# 已在 WebView2 加了
-    // --allow-running-insecure-content 允许混合内容，所以这里 http 请求不会被拦截。
-    const resp = await fetch(`${baseUrl}/list`, { cache: 'no-store' });
-    if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-
-    const data = await resp.json();
-    const photos: { thumb: string; original: string }[] = Array.isArray(data?.photos)
-      ? data.photos
-      : [];
-
-    // 2) 只渲染前 RENDER_MAX 张，防止显存/内存爆炸
-    const records = photos
-      .filter((p) => p && typeof p.thumb === 'string' && p.thumb.length > 0)
-      .slice(0, RENDER_MAX);
-
-    if (records.length === 0) {
-      hideLoading();
-      showToast('本地缓存里还没有照片');
-      return;
-    }
-
-    // 3) 确认拿到新数据后再清理，避免清空之后无图可建（geometry/material/texture 全部 dispose）
-    disposeAllPhotos();
-
-    const relPaths = records.map((p) => p.thumb);
-    const entries = await loadCacheThumbnails(relPaths);
-    if (entries.length === 0) {
-      hideLoading();
-      return;
-    }
-
-    updateLoading(entries.length, entries.length, '正在重建 3D 宇宙…');
-    await new Promise((resolve) => setTimeout(resolve, 0));
-
-    // 4) 重新生成真实照片卡片
-    buildImportedScene(entries);
-
-    // 把原图相对路径写回每张卡片，点击后可高清预览
-    for (const entry of entries) {
-      const record = records[entry.index];
-      const photo = photoMeshes[entry.index];
-      if (photo && record) {
-        photo.userData.originalRel = record.original || '';
+      // 1) 通过 C# 局域网服务读取本地缓存目录里的最新缩略图列表
+      const baseUrl = await bridge.GetServerUrlAsync();
+      if (!baseUrl) {
+        showToast('局域网服务未启动，无法读取照片列表');
+        return;
       }
-    }
 
-    // 5) 按当前布局（球体/圆环/螺旋/散落）重新排列
-    applyLayout(currentLayout);
-    hideLoading();
+      showLoading('正在读取本地照片缓存…', false);
+
+      // baseUrl 是 http://IP:端口（由 C# GetServerUrlAsync 返回）。
+      // 桌面页虽然通过 https://app.local 加载，但 C# 已在 WebView2 加了
+      // --allow-running-insecure-content 允许混合内容，所以这里 http 请求不会被拦截。
+      const resp = await fetch(`${baseUrl}/list`, { cache: 'no-store' });
+      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+
+      const data = await resp.json();
+      const photos: CachedPhotoRecord[] = Array.isArray(data?.photos)
+        ? data.photos
+        : [];
+
+      // 2) 只渲染前 RENDER_MAX 张，防止显存/内存爆炸
+      const records = photos
+        .filter((p) => p && typeof p.thumb === 'string' && p.thumb.length > 0)
+        .slice(0, RENDER_MAX);
+
+      if (records.length === 0) {
+        hideLoading();
+        showToast('本地缓存里还没有照片');
+        return;
+      }
+
+      // 3) 确认拿到新数据后再清理，避免清空之后无图可建（geometry/material/texture 全部 dispose）
+      disposeAllPhotos();
+
+      const entries = await loadCacheThumbnails(records);
+      if (entries.length === 0) {
+        hideLoading();
+        return;
+      }
+
+      updateLoading(entries.length, entries.length, '正在重建 3D 宇宙…');
+      await new Promise((resolve) => setTimeout(resolve, 0));
+
+      // 4) 重新生成真实照片卡片（原图相对路径已在 buildImportedScene 内精确绑定到对应卡片）
+      buildImportedScene(entries);
+
+      // 5) 按当前布局（球体/圆环/螺旋/散落）重新排列
+      applyLayout(currentLayout);
+      hideLoading();
+    } while (pendingUniverseRebuild);
   } catch (err) {
     hideLoading();
     console.warn('[AeroVerse] 重建照片宇宙失败：', err);
+  } finally {
+    isRebuildingUniverse = false;
   }
 }
 
-function showQrModal(url: string, fellBack: boolean): void {
-  const overlay = document.getElementById('qr-overlay');
+interface LanCandidate {
+  name: string;
+  ip: string;
+  url: string;
+  recommended: boolean;
+}
+
+interface TunnelStartPayload {
+  ok: boolean;
+  url: string;
+  provider: string;
+  error: string;
+}
+
+type QrTransferMode = 'lan' | 'tunnel';
+
+let currentQrMode: QrTransferMode = 'tunnel';
+let currentQrUrl = '';
+let cachedLanCandidates: LanCandidate[] = [];
+let qrRequestSeq = 0;
+
+function renderQrCode(url: string): void {
   const box = document.getElementById('qr-code');
   const urlText = document.getElementById('qr-url');
-  const hint = document.getElementById('qr-fallback-hint');
-  if (!overlay || !box || !urlText || !hint) return;
+  if (!box || !urlText) return;
 
+  currentQrUrl = url;
   urlText.textContent = url;
-  hint.classList.toggle('show', fellBack);
   box.innerHTML = '';
 
-  const QR = window.QRCode;
-  if (typeof QR !== 'undefined') {
-    new QR(box, { text: url, width: 220, height: 220, colorDark: '#111111', colorLight: '#ffffff' });
-  } else {
-    box.textContent = '二维码库加载失败，请直接输入上面的网址';
-  }
+  if (!url) return;
 
-  overlay.classList.remove('hidden');
+  const canvas = document.createElement('canvas');
+  box.appendChild(canvas);
+  void QRCode.toCanvas(canvas, url, {
+    width: 220,
+    margin: 1,
+    color: { dark: '#111111', light: '#ffffff' },
+  }).catch((err: unknown) => {
+    console.warn('[AeroVerse] 二维码生成失败：', err);
+    box.textContent = '二维码生成失败，请直接输入上面的网址';
+  });
 }
 
-// —— 「📱 手机传图」按钮：问 C# 要局域网地址，弹二维码 ——
+function setQrStatusBadge(text: string, isError = false): void {
+  const badge = document.getElementById('qr-status-badge');
+  if (!badge) return;
+  if (!text) {
+    badge.classList.add('hidden');
+    badge.classList.remove('error');
+    badge.textContent = '';
+    return;
+  }
+  badge.textContent = text;
+  badge.classList.toggle('error', isError);
+  badge.classList.remove('hidden');
+}
+
+function updateQrModeTabs(mode: QrTransferMode): void {
+  currentQrMode = mode;
+  document.getElementById('qr-tab-lan')?.classList.toggle('active', mode === 'lan');
+  document.getElementById('qr-tab-tunnel')?.classList.toggle('active', mode === 'tunnel');
+  document.getElementById('qr-refresh-btn')?.classList.toggle('hidden', mode !== 'tunnel');
+  const picker = document.getElementById('qr-lan-picker');
+  if (picker) {
+    picker.classList.toggle('hidden', mode !== 'lan' || cachedLanCandidates.length === 0);
+  }
+  const tip = document.getElementById('qr-tip');
+  if (tip) {
+    tip.textContent =
+      mode === 'lan'
+        ? '校园网/公司网或手机用 5G 扫不出？点击上方「🌐 跨网穿透」即可秒连'
+        : '已开启加密 HTTPS 隧道：已自动验证公网连通性，手机扫码即可秒开';
+  }
+}
+
+async function activateLanMode(): Promise<void> {
+  const bridge = getBridge();
+  if (!bridge) return;
+
+  const seq = ++qrRequestSeq;
+  updateQrModeTabs('lan');
+  setQrStatusBadge('');
+
+  try {
+    const [rawCandidates, fallbackUrl, fellBack] = await Promise.all([
+      bridge.GetLanCandidatesJsonAsync(),
+      bridge.GetServerUrlAsync(),
+      bridge.GetServerFellBackAsync(),
+    ]);
+    if (seq !== qrRequestSeq) return;
+
+    let candidates: LanCandidate[] = [];
+    try {
+      const parsed = JSON.parse(rawCandidates);
+      if (Array.isArray(parsed)) candidates = parsed;
+    } catch {
+      candidates = [];
+    }
+
+    cachedLanCandidates = candidates;
+    const hint = document.getElementById('qr-fallback-hint');
+    hint?.classList.toggle('show', fellBack);
+
+    const picker = document.getElementById('qr-lan-picker');
+    const select = document.getElementById('qr-lan-select') as HTMLSelectElement | null;
+    if (select && picker) {
+      select.innerHTML = '';
+      for (const c of candidates) {
+        const opt = document.createElement('option');
+        opt.value = c.url;
+        opt.textContent = `${c.name} (${c.ip})${c.recommended ? ' · 推荐' : ''}`;
+        select.appendChild(opt);
+      }
+      picker.classList.toggle('hidden', candidates.length === 0);
+    }
+
+    const url = candidates.length > 0 ? candidates[0].url : fallbackUrl;
+    if (!url) {
+      renderQrCode('');
+      setQrStatusBadge('未检测到可用局域网网卡，请切换「跨网穿透」', true);
+      return;
+    }
+
+    renderQrCode(url);
+  } catch (err) {
+    console.warn('[AeroVerse] 读取局域网地址失败：', err);
+    setQrStatusBadge('获取局域网地址失败，请尝试「跨网穿透」', true);
+  }
+}
+
+async function activateTunnelMode(forceRestart = false): Promise<void> {
+  const bridge = getBridge();
+  if (!bridge) return;
+
+  const seq = ++qrRequestSeq;
+  updateQrModeTabs('tunnel');
+  document.getElementById('qr-fallback-hint')?.classList.remove('show');
+
+  const box = document.getElementById('qr-code');
+  const urlText = document.getElementById('qr-url');
+  if (box) box.textContent = '正在建立并验证 HTTPS 隧道…';
+  if (urlText) urlText.textContent = '正在等待公网域名生效并检测连通性，请稍候（约 5~15 秒）';
+  currentQrUrl = '';
+  setQrStatusBadge(forceRestart ? '正在重新建立穿透通道…' : '正在连接并检测穿透节点…');
+
+  try {
+    const raw = await bridge.StartTunnelAsync(forceRestart);
+    if (seq !== qrRequestSeq) return;
+
+    const data = JSON.parse(raw) as TunnelStartPayload;
+    if (!data.ok || !data.url) {
+      if (box) box.textContent = '穿透启动失败，请点「刷新通道」重试';
+      if (urlText) urlText.textContent = '';
+      setQrStatusBadge(data.error || '穿透启动失败', true);
+      return;
+    }
+
+    setQrStatusBadge(`已就绪 · ${data.provider || 'HTTPS 隧道'}`);
+    renderQrCode(data.url);
+  } catch (err) {
+    if (seq !== qrRequestSeq) return;
+    console.warn('[AeroVerse] 启动跨网穿透失败：', err);
+    if (box) box.textContent = '穿透启动异常，请点「刷新通道」重试';
+    if (urlText) urlText.textContent = '';
+    setQrStatusBadge('穿透启动异常', true);
+  }
+}
+
+// —— 「📱 手机传图」按钮：打开双模式扫码弹窗 ——
 const phoneUploadBtn = document.getElementById('phone-upload-btn');
 phoneUploadBtn?.addEventListener('click', async () => {
   const bridge = getBridge();
@@ -1954,17 +2321,47 @@ phoneUploadBtn?.addEventListener('click', async () => {
     showToast('请从桌面端 AeroVerse 运行');
     return;
   }
+
+  const overlay = document.getElementById('qr-overlay');
+  overlay?.classList.remove('hidden');
+
+  if (currentQrMode === 'tunnel') {
+    await activateTunnelMode(false);
+  } else {
+    await activateLanMode();
+  }
+});
+
+document.getElementById('qr-tab-lan')?.addEventListener('click', () => {
+  void activateLanMode();
+});
+
+document.getElementById('qr-tab-tunnel')?.addEventListener('click', () => {
+  void activateTunnelMode(false);
+});
+
+document.getElementById('qr-refresh-btn')?.addEventListener('click', () => {
+  void activateTunnelMode(true);
+});
+
+(document.getElementById('qr-lan-select') as HTMLSelectElement | null)?.addEventListener(
+  'change',
+  (e) => {
+    const url = (e.currentTarget as HTMLSelectElement).value;
+    if (url) renderQrCode(url);
+  }
+);
+
+document.getElementById('qr-copy-btn')?.addEventListener('click', async () => {
+  if (!currentQrUrl) {
+    showToast('当前没有可复制的链接');
+    return;
+  }
   try {
-    const url = await bridge.GetServerUrlAsync();
-    const fellBack = await bridge.GetServerFellBackAsync();
-    if (!url) {
-      showToast('局域网服务启动失败，请检查端口占用');
-      return;
-    }
-    showQrModal(url, fellBack);
-  } catch (err) {
-    console.warn('[AeroVerse] 获取局域网地址失败：', err);
-    showToast('获取局域网地址失败');
+    await navigator.clipboard.writeText(currentQrUrl);
+    showToast('已复制传图链接到剪贴板');
+  } catch {
+    showToast('复制失败，请手动选中网址复制');
   }
 });
 
@@ -1980,11 +2377,35 @@ document.getElementById('qr-overlay')?.addEventListener('click', (e) => {
   if (e.target === e.currentTarget) closeQrModal();
 });
 
-// 桌面端习惯：按 Esc 也能关闭二维码弹窗（纯 UI 逻辑，不动 3D 渲染与网络）
+// 桌面端习惯：按 Esc 逐层关闭弹窗、原图预览或退出当前聚焦照片
 window.addEventListener('keydown', (e) => {
   if (e.key !== 'Escape') return;
-  const overlay = document.getElementById('qr-overlay');
-  if (overlay && !overlay.classList.contains('hidden')) closeQrModal();
+
+  const clearOverlay = document.getElementById('clear-overlay');
+  if (clearOverlay && !clearOverlay.classList.contains('hidden')) {
+    (document.getElementById('clear-cancel-btn') as HTMLButtonElement | null)?.click();
+    return;
+  }
+
+  const qrOverlay = document.getElementById('qr-overlay');
+  if (qrOverlay && !qrOverlay.classList.contains('hidden')) {
+    closeQrModal();
+    return;
+  }
+
+  if (originalOverlay && !originalOverlay.classList.contains('hidden')) {
+    originalOverlay.classList.add('hidden');
+    originalImage.src = '';
+    return;
+  }
+
+  if (selectedPhoto) {
+    selectedPhoto = null;
+    photoZoom = 1.0;
+    panOffset.set(0, 0, 0);
+    controls.enabled = true;
+    controls.autoRotate = true;
+  }
 });
 
 // —— 手机传图「防抖合并」状态 ——
@@ -2098,14 +2519,20 @@ clearPhotosBtn?.addEventListener('click', async () => {
   }
 });
 
-// 桌面端习惯：按 Esc 也能关闭清空确认弹窗（等同点「取消」）
-window.addEventListener('keydown', (e) => {
-  if (e.key !== 'Escape') return;
-  const overlay = document.getElementById('clear-overlay');
-  if (overlay && !overlay.classList.contains('hidden')) {
-    (document.getElementById('clear-cancel-btn') as HTMLButtonElement | null)?.click();
-  }
-});
+// 桌面端右上角窗口控制栏：仅在 WebView2 桌面端显示并绑定最小化 / 切换窗口 / 托盘隐藏
+const windowControls = document.getElementById('window-controls');
+if (windowControls && getBridge()) {
+  windowControls.classList.remove('hidden');
+  document.getElementById('win-min-btn')?.addEventListener('click', () => {
+    getBridge()?.MinimizeWindow();
+  });
+  document.getElementById('win-max-btn')?.addEventListener('click', () => {
+    getBridge()?.ToggleWindowState();
+  });
+  document.getElementById('win-close-btn')?.addEventListener('click', () => {
+    getBridge()?.CloseToTray();
+  });
+}
 
 // —— 启动时自动加载上次缓存的照片（持久化缓存的核心入口） ——
 void rebuildPhotoUniverseFromCache();

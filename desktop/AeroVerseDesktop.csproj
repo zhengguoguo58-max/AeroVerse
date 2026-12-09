@@ -24,9 +24,9 @@
     <Resource Include="Assets\app.ico" />
   </ItemGroup>
 
-  <!-- 自动把前端构建产物 D:\AeroVerse\dist 复制到输出目录的 dist 文件夹中 -->
+  <!-- 自动把前端构建产物 ..\frontend\dist 复制到输出目录的 dist 文件夹中 -->
   <ItemGroup>
-    <Content Include="..\AeroVerse\dist\**\*">
+    <Content Include="..\frontend\dist\**\*">
       <Link>dist\%(RecursiveDir)%(Filename)%(Extension)</Link>
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
     </Content>

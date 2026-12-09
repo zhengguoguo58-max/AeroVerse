@@ -63,37 +63,18 @@ public partial class MainWindow : Window
 
     private async void MainWindow_Loaded(object sender, RoutedEventArgs e)
     {
-        // 先处理防火墙入站规则，再启动局域网传图服务（普通用户虽能监听，但会被防火墙拦截）。
+        // 1) 立即启动局域网 TcpListener（纯监听，毫秒级完成，无需 UAC），保证前端启动时 /list 立即可用
         try
         {
-            // 1) 若尚未放行，先弹一个说明框，让用户理解接下来会弹出 UAC 提权申请
-            if (!WebServerHelper.FirewallRuleExists())
-            {
-                MessageBox.Show(
-                    "为了允许手机传图，需要网络权限，请点击“是”允许",
-                    "AeroVerse 网络权限",
-                    MessageBoxButton.OK,
-                    MessageBoxImage.Information);
-            }
-
-            // 2) 启动服务（WebServerHelper 会在监听前自动检测并提权添加防火墙规则）
-            WebServerHelper.Start();
+            WebServerHelper.StartListenerOnly();
+            // 后台预热跨网 HTTPS 隧道，让用户打开「手机传图」时 0 延迟秒出码（穿透走本机回环，无需防火墙提权）
+            TunnelHelper.PrewarmInBackground(WebServerHelper.Port);
         }
         catch
         {
-            // WebServerHelper 内部已兜底，这里再兜一层，绝不让启动流程崩溃
         }
 
-        // 3) 用户若在 UAC 弹窗点了「否」，规则未放行，提示手机传图功能可能受限
-        if (WebServerHelper.FirewallStatus == WebServerHelper.FirewallRuleStatus.Denied)
-        {
-            MessageBox.Show(
-                "未获得网络权限，手机传图功能可能受限",
-                "AeroVerse 提示",
-                MessageBoxButton.OK,
-                MessageBoxImage.Warning);
-        }
-
+        // 2) 直接初始化并显示 WebView2（零弹窗、零 UAC 干扰）
         await InitializeAsync();
     }
 
@@ -127,10 +108,14 @@ public partial class MainWindow : Window
             var environment = await CoreWebView2Environment.CreateAsync(null, null, environmentOptions);
             await webView.EnsureCoreWebView2Async(environment);
 
-            // 2.45) 前端若调用 window.close()（未来自绘关闭按钮等），同样走「最小化到托盘」而非退出
+            // 深色默认背景，避免 WebView2 渲染首帧前出现白屏闪烁
+            webView.DefaultBackgroundColor = System.Drawing.Color.Black;
+
+            // 2.45) 前端若调用 window.close()（自绘关闭按钮等），同样走「最小化到托盘」而非退出
             webView.CoreWebView2.WindowCloseRequested += (_, _) => HideToTray();
 
-            // 2.5) 注入宿主对象，供前端 JS 调用（CSharpBridge.ImportDroppedPhotoAsync / FetchOriginalAsync）
+            // 2.5) 注入宿主对象，供前端 JS 调用（CSharpBridge）
+            _bridge.AttachWindow(this);
             webView.CoreWebView2.AddHostObjectToScript("CSharpBridge", _bridge);
 
             // 2.55) 注入照片缓存管理宿主对象，供前端手动清空照片（PhotoManager.ClearAllPhotosAsync）
@@ -230,8 +215,39 @@ public partial class MainWindow : Window
     /// </summary>
     private void MainWindow_Closed(object? sender, EventArgs e)
     {
-        // 只停掉局域网服务；【绝不】清空缓存——缓存要跨启动保留，供下次启动自动加载。
+        WebServerHelper.PhotoReceived -= WebServerHelper_PhotoReceived;
+        // 停掉局域网服务与跨网穿透进程；【绝不】清空缓存——缓存要跨启动保留，供下次启动自动加载。
+        TunnelHelper.Stop();
         WebServerHelper.Stop();
+    }
+
+    /// <summary>供前端顶部自绘窗口栏调用：最小化到任务栏。</summary>
+    internal void MinimizeWindow()
+    {
+        WindowState = WindowState.Minimized;
+    }
+
+    /// <summary>供前端顶部自绘窗口栏调用：在全屏最大化与普通窗口之间切换。</summary>
+    internal void ToggleWindowState()
+    {
+        if (WindowState == WindowState.Maximized)
+        {
+            WindowState = WindowState.Normal;
+            Width = Math.Min(1280, SystemParameters.WorkArea.Width * 0.85);
+            Height = Math.Min(800, SystemParameters.WorkArea.Height * 0.85);
+            Left = (SystemParameters.WorkArea.Width - Width) / 2 + SystemParameters.WorkArea.Left;
+            Top = (SystemParameters.WorkArea.Height - Height) / 2 + SystemParameters.WorkArea.Top;
+        }
+        else
+        {
+            WindowState = WindowState.Maximized;
+        }
+    }
+
+    /// <summary>供前端顶部自绘窗口栏调用：最小化到系统托盘。</summary>
+    internal void MinimizeToTrayFromUi()
+    {
+        HideToTray();
     }
 
     /// <summary>
@@ -377,7 +393,7 @@ public partial class MainWindow : Window
     /// </summary>
     private void WebServerHelper_PhotoReceived(string json)
     {
-        Dispatcher.Invoke(() =>
+        Dispatcher.BeginInvoke(() =>
         {
             try
             {

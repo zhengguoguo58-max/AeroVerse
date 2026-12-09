@@ -4,17 +4,15 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>AeroVerse</title>
-    <!-- 所有样式统一抽离到 style.css，方便后续换肤 -->
     <link rel="stylesheet" href="/style.css" />
     <style>
-      /* 极暗深空渐变光晕：中心极暗深紫 #08050c → 边缘纯黑 #000000。
-         位于最底层，Three.js canvas（透明）叠加其上，绝不影响中间卡片。 */
+      /* 深邃宇宙底色：极克制的午夜星海渐变，位于 Three.js 透明画布最底层 */
       body {
         background: radial-gradient(
-          ellipse at 50% 42%,
-          #08050c 0%,
-          #050309 34%,
-          #030207 66%,
+          ellipse at 50% 38%,
+          #0a0f1d 0%,
+          #050811 42%,
+          #020307 74%,
           #000000 100%
         );
         background-attachment: fixed;
@@ -24,86 +22,96 @@
   <body>
     <div id="app"></div>
 
-    <!-- 底部玻璃态控制面板：所有按钮统一使用 .glass-btn 基类 + 语义化变体类 -->
-    <div id="control-panel">
-      <button id="import-photos-btn" class="glass-btn animated-btn glass-btn--primary" type="button">
-        <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" class="arr-2"><path d="M16.1716 10.9999L10.8076 5.63589L12.2218 4.22168L20 11.9999L12.2218 19.778L10.8076 18.3638L16.1716 12.9999H4V10.9999H16.1716Z"></path></svg>
-        <span class="text">📁 导入照片</span>
-        <span class="circle"></span>
-        <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" class="arr-1"><path d="M16.1716 10.9999L10.8076 5.63589L12.2218 4.22168L20 11.9999L12.2218 19.778L10.8076 18.3638L16.1716 12.9999H4V10.9999H16.1716Z"></path></svg>
+    <!-- 桌面端右上角悬浮窗口控制栏（仅 WebView2 桌面环境显示） -->
+    <div id="window-controls" class="window-controls hidden" aria-label="窗口控制">
+      <button id="win-min-btn" class="win-btn" type="button" title="最小化" aria-label="最小化">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><line x1="6" y1="12" x2="18" y2="12"/></svg>
       </button>
-      <button id="phone-upload-btn" class="glass-btn animated-btn glass-btn--primary" type="button">
-        <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" class="arr-2"><path d="M16.1716 10.9999L10.8076 5.63589L12.2218 4.22168L20 11.9999L12.2218 19.778L10.8076 18.3638L16.1716 12.9999H4V10.9999H16.1716Z"></path></svg>
-        <span class="text">📱 手机传图</span>
-        <span class="circle"></span>
-        <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" class="arr-1"><path d="M16.1716 10.9999L10.8076 5.63589L12.2218 4.22168L20 11.9999L12.2218 19.778L10.8076 18.3638L16.1716 12.9999H4V10.9999H16.1716Z"></path></svg>
+      <button id="win-max-btn" class="win-btn" type="button" title="切换窗口 / 全屏" aria-label="切换窗口或全屏">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="6" y="6" width="12" height="12" rx="2.5"/></svg>
       </button>
-      <span class="panel-divider"></span>
-      <button id="clear-photos-btn" class="glass-btn animated-btn glass-btn--danger" type="button">
-        <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" class="arr-2"><path d="M16.1716 10.9999L10.8076 5.63589L12.2218 4.22168L20 11.9999L12.2218 19.778L10.8076 18.3638L16.1716 12.9999H4V10.9999H16.1716Z"></path></svg>
-        <span class="text">🗑️ 清空所有照片</span>
-        <span class="circle"></span>
-        <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" class="arr-1"><path d="M16.1716 10.9999L10.8076 5.63589L12.2218 4.22168L20 11.9999L12.2218 19.778L10.8076 18.3638L16.1716 12.9999H4V10.9999H16.1716Z"></path></svg>
-      </button>
-      <span class="panel-divider"></span>
-      <button class="glass-btn animated-btn active" data-layout="scatter" type="button">
-        <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" class="arr-2"><path d="M16.1716 10.9999L10.8076 5.63589L12.2218 4.22168L20 11.9999L12.2218 19.778L10.8076 18.3638L16.1716 12.9999H4V10.9999H16.1716Z"></path></svg>
-        <span class="text">散落</span>
-        <span class="circle"></span>
-        <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" class="arr-1"><path d="M16.1716 10.9999L10.8076 5.63589L12.2218 4.22168L20 11.9999L12.2218 19.778L10.8076 18.3638L16.1716 12.9999H4V10.9999H16.1716Z"></path></svg>
-      </button>
-      <button class="glass-btn animated-btn" data-layout="sphere" type="button">
-        <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" class="arr-2"><path d="M16.1716 10.9999L10.8076 5.63589L12.2218 4.22168L20 11.9999L12.2218 19.778L10.8076 18.3638L16.1716 12.9999H4V10.9999H16.1716Z"></path></svg>
-        <span class="text">球体</span>
-        <span class="circle"></span>
-        <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" class="arr-1"><path d="M16.1716 10.9999L10.8076 5.63589L12.2218 4.22168L20 11.9999L12.2218 19.778L10.8076 18.3638L16.1716 12.9999H4V10.9999H16.1716Z"></path></svg>
-      </button>
-      <button class="glass-btn animated-btn" data-layout="ring" type="button">
-        <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" class="arr-2"><path d="M16.1716 10.9999L10.8076 5.63589L12.2218 4.22168L20 11.9999L12.2218 19.778L10.8076 18.3638L16.1716 12.9999H4V10.9999H16.1716Z"></path></svg>
-        <span class="text">圆环</span>
-        <span class="circle"></span>
-        <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" class="arr-1"><path d="M16.1716 10.9999L10.8076 5.63589L12.2218 4.22168L20 11.9999L12.2218 19.778L10.8076 18.3638L16.1716 12.9999H4V10.9999H16.1716Z"></path></svg>
-      </button>
-      <button class="glass-btn animated-btn" data-layout="helix" type="button">
-        <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" class="arr-2"><path d="M16.1716 10.9999L10.8076 5.63589L12.2218 4.22168L20 11.9999L12.2218 19.778L10.8076 18.3638L16.1716 12.9999H4V10.9999H16.1716Z"></path></svg>
-        <span class="text">螺旋</span>
-        <span class="circle"></span>
-        <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" class="arr-1"><path d="M16.1716 10.9999L10.8076 5.63589L12.2218 4.22168L20 11.9999L12.2218 19.778L10.8076 18.3638L16.1716 12.9999H4V10.9999H16.1716Z"></path></svg>
-      </button>
-      <button class="glass-btn animated-btn" data-layout="grid" type="button">
-        <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" class="arr-2"><path d="M16.1716 10.9999L10.8076 5.63589L12.2218 4.22168L20 11.9999L12.2218 19.778L10.8076 18.3638L16.1716 12.9999H4V10.9999H16.1716Z"></path></svg>
-        <span class="text">网格</span>
-        <span class="circle"></span>
-        <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" class="arr-1"><path d="M16.1716 10.9999L10.8076 5.63589L12.2218 4.22168L20 11.9999L12.2218 19.778L10.8076 18.3638L16.1716 12.9999H4V10.9999H16.1716Z"></path></svg>
-      </button>
-      <button class="glass-btn animated-btn" data-layout="wave" type="button">
-        <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" class="arr-2"><path d="M16.1716 10.9999L10.8076 5.63589L12.2218 4.22168L20 11.9999L12.2218 19.778L10.8076 18.3638L16.1716 12.9999H4V10.9999H16.1716Z"></path></svg>
-        <span class="text">波浪</span>
-        <span class="circle"></span>
-        <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" class="arr-1"><path d="M16.1716 10.9999L10.8076 5.63589L12.2218 4.22168L20 11.9999L12.2218 19.778L10.8076 18.3638L16.1716 12.9999H4V10.9999H16.1716Z"></path></svg>
-      </button>
-      <button class="glass-btn animated-btn" data-layout="tunnel" type="button">
-        <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" class="arr-2"><path d="M16.1716 10.9999L10.8076 5.63589L12.2218 4.22168L20 11.9999L12.2218 19.778L10.8076 18.3638L16.1716 12.9999H4V10.9999H16.1716Z"></path></svg>
-        <span class="text">隧道</span>
-        <span class="circle"></span>
-        <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" class="arr-1"><path d="M16.1716 10.9999L10.8076 5.63589L12.2218 4.22168L20 11.9999L12.2218 19.778L10.8076 18.3638L16.1716 12.9999H4V10.9999H16.1716Z"></path></svg>
+      <button id="win-close-btn" class="win-btn win-btn--close" type="button" title="最小化到托盘" aria-label="最小化到托盘">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><line x1="7" y1="7" x2="17" y2="17"/><line x1="17" y1="7" x2="7" y2="17"/></svg>
       </button>
     </div>
 
-<!-- 悬浮参数面板：实时调节布局的空间半径 / 间距 与 纵向缩放 / 高度 -->
-    <div id="param-panel">
-      <p class="param-head">⚙️ 布局参数</p>
-      <div class="param-row">
-        <label for="layout-scale">空间半径 / 间距</label>
-        <input id="layout-scale" type="range" min="0.5" max="3" step="0.01" value="1" />
-        <span id="layout-scale-value" class="param-value">1.00</span>
+    <!-- 底部悬浮空间玻璃 Dock（visionOS / iOS 风格） -->
+    <div id="control-panel" role="toolbar" aria-label="主控制栏">
+      <div class="dock-group">
+        <button id="import-photos-btn" class="glass-btn glass-btn--primary" type="button">
+          <svg class="btn-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
+            <polyline points="17 8 12 3 7 8"/>
+            <line x1="12" y1="3" x2="12" y2="15"/>
+          </svg>
+          <span>导入照片</span>
+        </button>
+        <button id="phone-upload-btn" class="glass-btn glass-btn--primary" type="button">
+          <svg class="btn-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <rect x="6" y="2" width="12" height="20" rx="2.5"/>
+            <line x1="12" y1="18" x2="12.01" y2="18"/>
+          </svg>
+          <span>手机传图</span>
+        </button>
+      </div>
+
+      <span class="panel-divider" aria-hidden="true"></span>
+
+      <div class="dock-group dock-group--layouts" role="group" aria-label="空间布局">
+        <button class="glass-btn active" data-layout="scatter" type="button"><span>散落</span></button>
+        <button class="glass-btn" data-layout="sphere" type="button"><span>球体</span></button>
+        <button class="glass-btn" data-layout="ring" type="button"><span>圆环</span></button>
+        <button class="glass-btn" data-layout="helix" type="button"><span>双螺旋</span></button>
+        <button class="glass-btn" data-layout="galaxy" type="button"><span>星系</span></button>
+        <button class="glass-btn" data-layout="mobius" type="button"><span>莫比乌斯</span></button>
+        <button class="glass-btn" data-layout="vortex" type="button"><span>漩涡</span></button>
+        <button class="glass-btn" data-layout="grid" type="button"><span>网格</span></button>
+        <button class="glass-btn" data-layout="wave" type="button"><span>波浪</span></button>
+        <button class="glass-btn" data-layout="tunnel" type="button"><span>隧道</span></button>
+      </div>
+
+      <span class="panel-divider" aria-hidden="true"></span>
+
+      <button id="clear-photos-btn" class="glass-btn glass-btn--danger" type="button" title="清空所有照片">
+        <svg class="btn-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <polyline points="3 6 5 6 21 6"/>
+          <path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/>
+          <path d="M10 11v6"/>
+          <path d="M14 11v6"/>
+          <path d="M9 6V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2"/>
+        </svg>
+        <span>清空</span>
+      </button>
+    </div>
+
+    <!-- 右侧悬浮参数面板（iOS 控制中心磨砂卡片） -->
+    <div id="param-panel" aria-label="布局参数">
+      <div class="param-head">
+        <svg class="param-head-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <line x1="4" y1="21" x2="4" y2="14"/>
+          <line x1="4" y1="10" x2="4" y2="3"/>
+          <line x1="12" y1="21" x2="12" y2="12"/>
+          <line x1="12" y1="8" x2="12" y2="3"/>
+          <line x1="20" y1="21" x2="20" y2="16"/>
+          <line x1="20" y1="12" x2="20" y2="3"/>
+          <line x1="1" y1="14" x2="7" y2="14"/>
+          <line x1="9" y1="8" x2="15" y2="8"/>
+          <line x1="17" y1="16" x2="23" y2="16"/>
+        </svg>
+        <span>空间参数</span>
       </div>
       <div class="param-row">
-        <label for="layout-height">纵向缩放 / 高度</label>
-        <input id="layout-height" type="range" min="0.5" max="3" step="0.01" value="1" />
+        <label for="layout-scale">空间半径与间距</label>
+        <span id="layout-scale-value" class="param-value">1.00</span>
+        <input id="layout-scale" type="range" min="0.5" max="3" step="0.01" value="1" />
+      </div>
+      <div class="param-row">
+        <label for="layout-height">纵向缩放与高度</label>
         <span id="layout-height-value" class="param-value">1.00</span>
+        <input id="layout-height" type="range" min="0.5" max="3" step="0.01" value="1" />
       </div>
     </div>
+
     <!-- 屏幕中央加载遮罩 -->
     <div id="loading-overlay" class="loading-overlay hidden" aria-hidden="true">
       <div class="loading-box">
@@ -117,30 +125,48 @@
 
     <!-- 原图预览覆盖层 -->
     <div id="original-overlay" class="loading-overlay hidden" aria-hidden="true">
+      <button type="button" class="preview-close-btn" aria-label="关闭原图预览" title="关闭 (Esc)">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><line x1="7" y1="7" x2="17" y2="17"/><line x1="17" y1="7" x2="7" y2="17"/></svg>
+      </button>
       <div class="loading-box loading-box--preview">
         <img id="original-image" alt="原图预览" />
       </div>
+      <p class="preview-hint">点击任意处或按 Esc 退出预览</p>
     </div>
 
-    <!-- 手机传图：二维码弹窗（赛博朋克流光卡片） -->
+    <!-- 手机传图：iOS 空间玻璃弹窗（局域网直连 + 跨网 HTTPS 穿透双模式） -->
     <div id="qr-overlay" class="loading-overlay qr-overlay hidden" aria-hidden="true">
-      <div class="qr-modal">
-        <p class="qr-title">📱 手机扫码上传照片</p>
+      <div class="qr-modal" role="dialog" aria-modal="true" aria-labelledby="qr-dialog-title">
+        <p id="qr-dialog-title" class="qr-title">手机扫码传图</p>
+        <div class="qr-mode-tabs" role="tablist">
+          <button id="qr-tab-lan" type="button" class="qr-tab" role="tab">局域网直连</button>
+          <button id="qr-tab-tunnel" type="button" class="qr-tab active" role="tab">跨网穿透</button>
+        </div>
+        <div id="qr-lan-picker" class="qr-lan-picker hidden">
+          <label for="qr-lan-select">网络接口</label>
+          <select id="qr-lan-select"></select>
+        </div>
         <p id="qr-fallback-hint" class="qr-fallback-hint">端口 8080 被占用，已自动切换</p>
+        <p id="qr-status-badge" class="qr-status-badge hidden"></p>
         <div id="qr-code"></div>
         <p id="qr-url" class="qr-url"></p>
-        <button id="qr-close-btn" type="button" class="glass-btn glass-btn--primary">关闭</button>
+        <p id="qr-tip" class="qr-tip">已开启加密 HTTPS 隧道，支持任意 Wi-Fi、校园网与 5G 扫码直传</p>
+        <div class="qr-actions">
+          <button id="qr-refresh-btn" type="button" class="modal-btn modal-btn--secondary hidden">刷新通道</button>
+          <button id="qr-copy-btn" type="button" class="modal-btn modal-btn--secondary">复制链接</button>
+          <button id="qr-close-btn" type="button" class="modal-btn modal-btn--primary">完成</button>
+        </div>
       </div>
     </div>
 
-    <!-- 清空照片：确认弹窗（赛博朋克流光卡片，与手机传图同款） -->
+    <!-- 清空照片：iOS 暗黑玻璃确认弹窗 -->
     <div id="clear-overlay" class="loading-overlay qr-overlay hidden" aria-hidden="true">
-      <div class="qr-modal">
-        <p class="qr-title">🗑️ 清空所有照片</p>
-        <p class="qr-url">确定要清空所有照片吗？<br />此操作会同时删除磁盘缓存和 3D 宇宙里的照片，且无法恢复。</p>
+      <div class="qr-modal qr-modal--compact" role="alertdialog" aria-modal="true" aria-labelledby="clear-dialog-title">
+        <p id="clear-dialog-title" class="qr-title">清空所有照片</p>
+        <p class="qr-desc">此操作会同时删除本地磁盘缓存和 3D 宇宙中的全部照片，且无法恢复。</p>
         <div class="qr-actions">
-          <button id="clear-cancel-btn" type="button" class="glass-btn glass-btn--primary">取消</button>
-          <button id="clear-confirm-btn" type="button" class="glass-btn glass-btn--danger">确认清空</button>
+          <button id="clear-cancel-btn" type="button" class="modal-btn modal-btn--secondary">取消</button>
+          <button id="clear-confirm-btn" type="button" class="modal-btn modal-btn--danger">确认清空</button>
         </div>
       </div>
     </div>
@@ -148,7 +174,6 @@
     <div id="toast" class="toast" aria-live="polite"></div>
     <div id="receive-status" aria-live="polite"></div>
 
-    <script src="https://cdn.jsdelivr.net/npm/qrcodejs@1.0.0/qrcode.min.js"></script>
     <script type="module" src="/src/main.ts"></script>
   </body>
 </html>

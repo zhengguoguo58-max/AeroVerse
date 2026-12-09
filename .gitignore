@@ -3,6 +3,7 @@ dist/
 bin/
 obj/
 .vs/
+.codegraph/
 publish/
 *.exe
 *.pdb
