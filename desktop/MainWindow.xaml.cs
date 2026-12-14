@@ -98,6 +98,14 @@ public partial class MainWindow : Window
             }
 
             // 2) 初始化 WebView2 的 CoreWebView2Environment
+            // 显式指定可写的 userDataFolder（%LocalAppData%\AeroVerse\WebView2），
+            // 避免程序装在 Program Files 或只读目录时 WebView2 默认往 exe 同级目录写缓存而报错。
+            var webViewUserDataDir = Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                "AeroVerse",
+                "WebView2");
+            Directory.CreateDirectory(webViewUserDataDir);
+
             // 桌面页面通过 https://app.local 加载，但局域网传图服务是纯 http://IP:8080。
             // 默认浏览器会把这种「https 页面请求 http 资源」判为混合内容并拦截，
             // 导致前端 /list 接口被拦、照片宇宙显示不出照片。这里显式允许混合内容。
@@ -105,7 +113,7 @@ public partial class MainWindow : Window
             {
                 AdditionalBrowserArguments = "--allow-running-insecure-content",
             };
-            var environment = await CoreWebView2Environment.CreateAsync(null, null, environmentOptions);
+            var environment = await CoreWebView2Environment.CreateAsync(null, webViewUserDataDir, environmentOptions);
             await webView.EnsureCoreWebView2Async(environment);
 
             // 深色默认背景，避免 WebView2 渲染首帧前出现白屏闪烁
@@ -139,8 +147,18 @@ public partial class MainWindow : Window
             // 3) 加载本地静态网页入口
             webView.Source = new Uri(AppUrl);
         }
+        catch (WebView2RuntimeNotFoundException)
+        {
+            ShowLoadError(
+                "当前系统未安装 Microsoft Edge WebView2 运行时。\n\n" +
+                "AeroVerse 桌面端需要 WebView2 才能渲染 3D 照片宇宙。\n" +
+                "请点击下方按钮前往微软官网下载并安装（约 2 MB 引导程序），安装完成后重新打开 AeroVerse。",
+                downloadUrl: "https://go.microsoft.com/fwlink/p/?LinkId=2124703",
+                actionLabel: "下载 Microsoft Edge WebView2 运行时");
+        }
         catch (Exception ex)
         {
+            App.LogCrash("webview2-init", ex);
             ShowLoadError($"页面加载失败：{ex.Message}");
         }
     }
@@ -148,7 +166,7 @@ public partial class MainWindow : Window
     /// <summary>
     /// 在窗口上显示友好错误提示（覆盖在 WebView 上方），避免白屏。
     /// </summary>
-    private void ShowLoadError(string message)
+    private void ShowLoadError(string message, string? downloadUrl = null, string? actionLabel = null)
     {
         // 只显示一次，防止重复叠加覆盖层
         if (_loadErrorShown)
@@ -168,23 +186,52 @@ public partial class MainWindow : Window
             {
                 var overlay = new Border
                 {
-                    Background = Brushes.White,
+                    Background = new SolidColorBrush(Color.FromRgb(14, 17, 26)),
                     Padding = new Thickness(32),
                 };
 
-                var text = new TextBlock
+                var stack = new StackPanel
                 {
-                    Text = message,
-                    FontSize = 16,
-                    Foreground = Brushes.DarkRed,
-                    TextWrapping = TextWrapping.Wrap,
-                    TextAlignment = TextAlignment.Center,
                     HorizontalAlignment = HorizontalAlignment.Center,
                     VerticalAlignment = VerticalAlignment.Center,
                     MaxWidth = 600,
                 };
 
-                overlay.Child = text;
+                var text = new TextBlock
+                {
+                    Text = message,
+                    FontSize = 15,
+                    Foreground = new SolidColorBrush(Color.FromRgb(236, 240, 248)),
+                    TextWrapping = TextWrapping.Wrap,
+                    TextAlignment = TextAlignment.Center,
+                };
+                stack.Children.Add(text);
+
+                if (!string.IsNullOrWhiteSpace(downloadUrl))
+                {
+                    var btn = new Button
+                    {
+                        Content = actionLabel ?? "打开下载页面",
+                        Margin = new Thickness(0, 20, 0, 0),
+                        Padding = new Thickness(20, 10, 20, 10),
+                        HorizontalAlignment = HorizontalAlignment.Center,
+                        Cursor = Cursors.Hand,
+                    };
+                    btn.Click += (_, _) =>
+                    {
+                        try
+                        {
+                            System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(downloadUrl)
+                            {
+                                UseShellExecute = true
+                            });
+                        }
+                        catch { }
+                    };
+                    stack.Children.Add(btn);
+                }
+
+                overlay.Child = stack;
                 root.Children.Add(overlay);
             }
             else
@@ -360,7 +407,7 @@ public partial class MainWindow : Window
     /// <summary>
     /// 从托盘恢复主窗口并置前。
     /// </summary>
-    private void RestoreFromTray()
+    internal void RestoreFromTray()
     {
         Show();
         if (WindowState == WindowState.Minimized)

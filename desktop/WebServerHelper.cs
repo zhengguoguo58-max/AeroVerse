@@ -86,7 +86,24 @@ public static class WebServerHelper
 
             if (_listener == null)
             {
-                ErrorMessage = $"端口 {PortStart}~{PortEnd} 都被占用（{lastError ?? "未知原因"}）";
+                // 8080~8090 全部被占用时，回退让系统分配任意可用回环端口，确保任意环境下都能正常启动
+                try
+                {
+                    var fallbackListener = new TcpListener(IPAddress.Loopback, 0);
+                    fallbackListener.Start();
+                    _listener = fallbackListener;
+                    Port = ((IPEndPoint)fallbackListener.LocalEndpoint).Port;
+                    FellBack = true;
+                }
+                catch (SocketException ex)
+                {
+                    lastError = ex.Message;
+                }
+            }
+
+            if (_listener == null)
+            {
+                ErrorMessage = $"端口 {PortStart}~{PortEnd} 及系统随机端口均不可用（{lastError ?? "未知原因"}）";
                 return;
             }
 
